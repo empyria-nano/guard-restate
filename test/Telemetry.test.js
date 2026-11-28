@@ -12,6 +12,7 @@ import {
 	resetTelemetry,
 	setSpanAttributes,
 	startTelemetry,
+	metricsEndpoint,
 	TRACING_HOOK,
 	tracesEndpoint,
 	withTracing,
@@ -38,6 +39,37 @@ const tracing = () => {
 	startTelemetry({ processor: new SimpleSpanProcessor({ exporter }) })
 	return exporter
 }
+
+describe('metricsEndpoint', () => {
+	test('off without an endpoint, or when the SDK is disabled', () => {
+		expect(metricsEndpoint({})).toBeUndefined()
+		expect(
+			metricsEndpoint({
+				OTEL_EXPORTER_OTLP_ENDPOINT: 'http://c:4318',
+				OTEL_SDK_DISABLED: 'TRUE',
+			}),
+		).toBeUndefined()
+	})
+
+	test('the metrics path is added to the general endpoint; the metrics endpoint wins as it is', () => {
+		expect(metricsEndpoint({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://c:4318/' })).toBe(
+			'http://c:4318/v1/metrics',
+		)
+		expect(
+			metricsEndpoint({
+				OTEL_EXPORTER_OTLP_ENDPOINT: 'http://c:4318',
+				OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://m:4318/custom',
+			}),
+		).toBe('http://m:4318/custom')
+	})
+
+	test('startTelemetry reports metrics with the endpoint, and nothing without it', async () => {
+		expect(startTelemetry({ env: {} })).toMatchObject({ enabled: false, metrics: false })
+		await resetTelemetry()
+		const on = startTelemetry({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:9' } })
+		expect(on).toMatchObject({ enabled: true, metrics: true })
+	})
+})
 
 describe('tracesEndpoint', () => {
 	test('off without an endpoint, or when the SDK is disabled', () => {

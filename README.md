@@ -184,6 +184,9 @@ serveEndpoint({
 - Without it the endpoint is ready once it listens.
 - Every change of readiness is logged and, when tracing is on, is a span `health.change` (ERROR when not ready), with the
   status, reason and check status as attributes, never the output text.
+- When metrics are on (the same OTLP endpoint, see [Tracing](#tracing)), readiness is also the gauge `health.ready`: 1 ready,
+  0 not, collected every `OTEL_METRIC_EXPORT_INTERVAL` (15 s). Who reports is the resource (`OTEL_SERVICE_NAME`); an alert
+  watches this.
 
 `setupRestate`'s `healthCheckFn(req, res, state)` still takes over the whole health port when given (and `healthCheck` is
 not used then). Before this, its liveness was 503 until the deployment registered; it is now 200 whenever the process
@@ -232,7 +235,8 @@ network.
 OpenTelemetry tracing needs nothing in a service, and is off unless the environment asks for it:
 
 ```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318   # on: OTLP/HTTP, traces to <endpoint>/v1/traces
+OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318   # on: OTLP/HTTP, traces to <endpoint>/v1/traces, metrics to <endpoint>/v1/metrics
+OTEL_METRIC_EXPORT_INTERVAL=15000                   # how often metrics are sent, in ms
 OTEL_SERVICE_NAME=HelloService_v1                   # who reports (and OTEL_RESOURCE_ATTRIBUTES for version, revision, ...)
 OTEL_SDK_DISABLED=true                              # off, whatever else is set
 ```
@@ -243,6 +247,9 @@ under the trace Restate passes in, so Restate's spans and the service's are one 
 start the exporter and flush it on shutdown. Agents add OpenTelemetry's GenAI attributes to each model step (model, token
 counts, finish reason) and the tool name to each tool's span; a validation failure is an event with the side. Never
 prompt, reply or payload text.
+
+Metrics go to the same collector: `serveEndpoint` and `setupRestate` register a meter provider and report the endpoint's
+readiness as `health.ready` (see [Health](#health)).
 
 When it is off (no endpoint), nothing is added or registered: services behave exactly as before. One service can stay
 out while the rest is traced: `defineService({ name, handlers, tracing: false })` (the same for `defineAgent`).

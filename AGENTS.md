@@ -142,6 +142,11 @@ hooks, **only when** the environment has an OTLP endpoint (`OTEL_EXPORTER_OTLP_E
 OTLP/HTTP exporter, resource from `OTEL_SERVICE_NAME`/`OTEL_RESOURCE_ATTRIBUTES`, AsyncLocalStorage context manager) and flush
 on shutdown.
 
+Metrics share the endpoint (`metricsEndpoint`: `..._METRICS_ENDPOINT`, else `<endpoint>/v1/metrics`): `startTelemetry` also
+registers a `MeterProvider` with a periodic OTLP/HTTP reader (`OTEL_METRIC_EXPORT_INTERVAL`, default 15 s), and the endpoints
+call `observeHealth(monitor)` right after it. The order matters: the metrics API has no proxy provider, so a meter taken
+before the provider is registered stays a no-op. Tests pass `metricReader` (and/or `processor`): only what is passed starts.
+
 Not through `defaultServiceOptions`: the SDK spreads a service's own `options` over the endpoint defaults, so a service with
 hooks of its own would silently lose the tracing hook (`buildServiceComponent` in the SDK's `endpoint.js`).
 

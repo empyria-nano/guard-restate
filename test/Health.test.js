@@ -2,11 +2,18 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { createServer } from 'node:http'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace'
 import {
+	AggregationTemporality,
+	InMemoryMetricExporter,
+	PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics'
+import {
 	createHealthHandler,
 	createHealthMonitor,
 	HEALTH_PATHS,
+	HEALTH_METRIC,
 	listenHealth,
 	normalizeCheckResult,
+	observeHealth,
 	reportHealthChange,
 	resolveHealthPort,
 } from '../lib/Health.js'
@@ -327,5 +334,43 @@ describe('reportHealthChange', () => {
 		} finally {
 			console.log = log
 		}
+	})
+})
+
+describe('observeHealth', () => {
+	/** The values of health.ready the meter collected, in order. */
+	const collected = (exporter) =>
+		exporter
+			.getMetrics()
+			.flatMap((r) => r.scopeMetrics)
+			.flatMap((s) => s.metrics)
+			.filter((m) => m.descriptor.name === HEALTH_METRIC)
+			.flatMap((m) => m.dataPoints.map((p) => p.value))
+
+	test('a gauge health.ready: 1 while ready, 0 when not, read at each collection', async () => {
+		const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE)
+		const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 60_000 })
+		expect(startTelemetry({ metricReader: reader })).toMatchObject({ metrics: true })
+		const { monitor } = monitorOf()
+		const stop = observeHealth(monitor)
+		await reader.forceFlush()
+		monitor.start()
+		await reader.forceFlush()
+		monitor.stop()
+		await reader.forceFlush()
+		expect(collected(exporter)).toEqual([0, 1, 0])
+		stop()
+	})
+
+	test('does nothing and never throws while metrics are off', () => {
+		const { monitor } = monitorOf()
+		expect(() => observeHealth(monitor)()).not.toThrow()
+		expect(() =>
+			observeHealth(monitor, {
+				createObservableGauge: () => {
+					throw new Error('no')
+				},
+			})(),
+		).not.toThrow()
 	})
 })
