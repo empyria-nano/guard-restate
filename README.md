@@ -251,6 +251,11 @@ prompt, reply or payload text.
 Metrics go to the same collector: `serveEndpoint` and `setupRestate` register a meter provider and report the endpoint's
 readiness as `health.ready` (see [Health](#health)).
 
+A crash is reported before the process goes: with telemetry on, `serveEndpoint` and `setupRestate` install `reportCrashes`.
+An error nobody caught or a rejection nobody handled becomes a span `process crashed` in the error state, with the
+exception's type, message and stack (`process.crash` says which of the two); the spans and metrics still buffered are sent
+(at most 2 s), the error is written to stderr as before, and the process exits with 1, as it would have.
+
 When it is off (no endpoint), nothing is added or registered: services behave exactly as before. One service can stay
 out while the rest is traced: `defineService({ name, handlers, tracing: false })` (the same for `defineAgent`).
 

@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace'
 import { MockLanguageModelV4 } from 'ai/test'
@@ -8,7 +9,9 @@ import { genAiAttributes, runAgentLoop } from '../lib/agent/Loop.js'
 import { fakeCtx, textResult } from './agent/fakes.js'
 import {
 	addSpanEvent,
+	CRASH_SPAN,
 	flushTelemetry,
+	reportCrashes,
 	resetTelemetry,
 	setSpanAttributes,
 	startTelemetry,
@@ -256,5 +259,81 @@ describe('genAiAttributes', () => {
 			'gen_ai.operation.name': 'chat',
 			'empyria.agent.step': 0,
 		})
+	})
+})
+
+describe('reportCrashes', () => {
+	/** A process that does not exit: what it would have exited with is kept. */
+	const fakeProcess = () => {
+		const on = new EventEmitter()
+		const exits = []
+		const logged = []
+		let exited
+		const done = new Promise((resolve) => (exited = resolve))
+		reportCrashes({
+			on,
+			exit: (code) => {
+				exits.push(code)
+				exited()
+			},
+			log: (...args) => logged.push(args),
+			timeoutMs: 50,
+		})
+		return { on, exits, logged, done }
+	}
+
+	test('an uncaught error becomes an error span with its stack, is written to stderr, and the process exits with 1', async () => {
+		const exporter = tracing()
+		const { on, exits, logged, done } = fakeProcess()
+		const error = new TypeError('cannot read properties of undefined')
+		on.emit('uncaughtException', error)
+		await done
+		const [span] = exporter.getFinishedSpans()
+		expect(span.name).toBe(CRASH_SPAN)
+		expect(span.status.code).toBe(2) // ERROR
+		expect(span.status.message).toBe('cannot read properties of undefined')
+		expect(span.attributes).toMatchObject({
+			'process.crash': 'uncaughtException',
+			'exception.type': 'TypeError',
+			'exception.message': 'cannot read properties of undefined',
+		})
+		expect(span.attributes['exception.stacktrace']).toContain('TypeError')
+		expect(span.events.map((e) => e.name)).toContain('exception')
+		expect(logged).toEqual([['uncaughtException:', error]])
+		expect(exits).toEqual([1])
+	})
+
+	test('an unhandled rejection of something that is not an Error is reported too', async () => {
+		const exporter = tracing()
+		const { on, exits, done } = fakeProcess()
+		on.emit('unhandledRejection', 'the reason')
+		await done
+		const [span] = exporter.getFinishedSpans()
+		expect(span.attributes).toMatchObject({
+			'process.crash': 'unhandledRejection',
+			'exception.message': 'the reason',
+		})
+		expect(exits).toEqual([1])
+	})
+
+	test('a second crash while the first is reported changes nothing, and it installs once', async () => {
+		const exporter = tracing()
+		const { on, exits, done } = fakeProcess()
+		on.emit('uncaughtException', new Error('first'))
+		on.emit('uncaughtException', new Error('second'))
+		await done
+		expect(exporter.getFinishedSpans().map((s) => s.status.message)).toEqual(['first'])
+		expect(exits).toEqual([1])
+		expect(reportCrashes({ on, exit: () => {} })).toBe(false)
+		expect(on.listenerCount('uncaughtException')).toBe(1)
+	})
+
+	test('without telemetry the process still exits with 1 after saying why', async () => {
+		startTelemetry({ env: {} })
+		const { on, exits, logged, done } = fakeProcess()
+		on.emit('uncaughtException', new Error('no collector'))
+		await done
+		expect(logged).toHaveLength(1)
+		expect(exits).toEqual([1])
 	})
 })

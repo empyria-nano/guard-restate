@@ -147,6 +147,11 @@ registers a `MeterProvider` with a periodic OTLP/HTTP reader (`OTEL_METRIC_EXPOR
 call `observeHealth(monitor)` right after it. The order matters: the metrics API has no proxy provider, so a meter taken
 before the provider is registered stays a no-op. Tests pass `metricReader` (and/or `processor`): only what is passed starts.
 
+Crashes: the endpoints call `reportCrashes()` when `startTelemetry().enabled`. It listens to `uncaughtException` and
+`unhandledRejection` (once per process), records a `process crashed` error span with the exception, flushes, logs to stderr
+and exits with 1. Adding such a listener takes the default exit away, so it must always end in `exit(1)`, whatever fails on
+the way. Tests pass `{on, exit, log}`: never let a test install it on the real `process`.
+
 Not through `defaultServiceOptions`: the SDK spreads a service's own `options` over the endpoint defaults, so a service with
 hooks of its own would silently lose the tracing hook (`buildServiceComponent` in the SDK's `endpoint.js`).
 
