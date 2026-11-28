@@ -156,6 +156,40 @@ replaced `sdk-trace-base` with `sdk-trace`, renamed `BasicTracerProvider` to `Tr
 `{ exporter }`, and stopped reading the `OTEL_BSP_*`, sampler and span-limit variables (none are used here). It also calls
 span events deprecated: `addSpanEvent` (the `validation.failed` event) still works, but may need to become an attribute later.
 
+## Health (`lib/Health.js`)
+
+`serveEndpoint` and `setupRestate` serve `/health/liveness`, `/health/readiness` and `/health` over HTTP/1.1 on a port of
+their own (`healthPort`, `HEALTH_PORT`, else port + 1). Keep these rules when touching it:
+
+- **Liveness never depends on anything but the process answering.** Not on registration, not on the service's
+  `healthCheck`: a shared dependency that is down must not make every copy restart in a loop. Readiness carries the rest.
+- **The service's `healthCheck` runs in the background**, never per request, with a timeout that aborts its `signal`;
+  probes only read the last result. A throw, a wrong answer, a timeout or a stale result is `fail`.
+- **A derived health port that is taken is not fatal** (logged, the endpoint serves without health): a supervisor that hands
+  out consecutive ports (the fluamus deployer) would otherwise see one revision kill the next. An explicit one must be free.
+- Readiness changes are reported by `reportHealthChange` (log line and span `health.change`); never put the check's output
+  text on the span.
+- `defaultHealthCheck` and `healthCheckFn` stay for callers that use them.
+
+## Protection (`lib/Security.js`)
+
+Two settings, both delegated to Restate and the SDK; the library adds no check of its own inside a handler.
+
+- **Request identity.** `serveEndpoint` and `setupRestate` build their endpoint options with `endpointOptions`, which calls
+  `resolveIdentityKeys` **before anything is started**: option over `RESTATE_IDENTITY_KEYS`, and `requireIdentity` over
+  `RESTATE_IDENTITY_REQUIRED`. Required without a key throws; so does a value that is not `publickeyv1_...` (the message
+  never repeats the value, it may be a private key). Any new place that calls `restate.createEndpointHandler` must go through
+  `endpointOptions`, or it serves unprotected.
+- **Private.** `withPrivate` turns a definition's `private` flag into the SDK's `ingressPrivate` and removes the flag; the
+  definers apply it first. Not the default: making services private by default would cut off consumers that call them from
+  the ingress.
+
+Checked against Restate 1.8.1 with a real server: an unsigned call to the endpoint gets 401, a private service called through
+the ingress gets 400 "the invoked service is not public", and a public workflow still reaches it. The JWT Restate sends is
+EdDSA with `kid` = the public key and `aud` = the request path; `test/Security.test.js` signs one itself to test the accepted
+case. Not for authorising a caller with a token: a hook runs on every attempt (a token valid at the start has expired when a
+workflow wakes up), so such a check would have to be a handler wrapper that journals its result.
+
 ## Zero-dependency preference
 
 Cron parsing uses `croner` (zero dependencies), not `cron-parser` (pulls in `luxon`). If you

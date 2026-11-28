@@ -43,15 +43,17 @@ import { checkServiceHandler } from '@empyria/restate/lib/Admin.js'
 
 ## Modules
 
-| Module                                   | Purpose                                                                                                                                                                                                                                                                                                |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [lib/Admin.js](./lib/Admin.js)           | Restate Admin API client — service/handler discovery, deployment registration and teardown, workflow/message dispatch, `defineWorkflow`/`defineService`/`defineObject` construct definers, and `setupRestate` for wiring up an endpoint with health checks and graceful shutdown.                      |
-| [lib/Caller.js](./lib/Caller.js)         | `CallerServiceDef` — a generic Restate service that dispatches a call to any handler on any other service by name, for when the target isn't known at compile time.                                                                                                                                    |
-| [lib/Cron.js](./lib/Cron.js)             | `cronJobInitiator`/`cronJob` — Restate services implementing cron-driven, replay-safe recurring job scheduling on top of `croner`.                                                                                                                                                                     |
-| [lib/Pubsub.js](./lib/Pubsub.js)         | `definePubsub` (register a pubsub Virtual Object on your endpoint), `pubsubPublisher` (publish into it from inside a handler, in-process), `pubsubClient` (publish/pull/subscribe to it from anywhere else, over the network) — thin wrappers around `@restatedev/pubsub`/`@restatedev/pubsub-client`. |
-| [lib/Validation.js](./lib/Validation.js) | `withValidation` — publishes its schemas to Restate through `define*`, and wraps a workflow handler with input/output JSON schema validation via `@empyria/common`.                                                                                                                                    |
-| [lib/Endpoint.js](./lib/Endpoint.js)     | `serveEndpoint` — serves services/workflows over HTTP/2 without registering itself or deleting its deployment on exit (for a supervisor that registers the address).                                                                                                                                   |
-| [lib/Telemetry.js](./lib/Telemetry.js)   | Optional OpenTelemetry tracing, off unless the environment configures it: `withTracing` (used by the definers), `startTelemetry` (used by `serveEndpoint`/`setupRestate`), and `setSpanAttributes`/`addSpanEvent` for library code. See [Tracing](#tracing).                                           |
+| Module                                   | Purpose                                                                                                                                                                                                                                                                                                         |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [lib/Admin.js](./lib/Admin.js)           | Restate Admin API client — service/handler discovery, deployment registration and teardown, workflow/message dispatch, `defineWorkflow`/`defineService`/`defineObject` construct definers, and `setupRestate` for wiring up an endpoint with health checks and graceful shutdown.                               |
+| [lib/Caller.js](./lib/Caller.js)         | `CallerServiceDef` — a generic Restate service that dispatches a call to any handler on any other service by name, for when the target isn't known at compile time.                                                                                                                                             |
+| [lib/Cron.js](./lib/Cron.js)             | `cronJobInitiator`/`cronJob` — Restate services implementing cron-driven, replay-safe recurring job scheduling on top of `croner`.                                                                                                                                                                              |
+| [lib/Pubsub.js](./lib/Pubsub.js)         | `definePubsub` (register a pubsub Virtual Object on your endpoint), `pubsubPublisher` (publish into it from inside a handler, in-process), `pubsubClient` (publish/pull/subscribe to it from anywhere else, over the network) — thin wrappers around `@restatedev/pubsub`/`@restatedev/pubsub-client`.          |
+| [lib/Validation.js](./lib/Validation.js) | `withValidation` — publishes its schemas to Restate through `define*`, and wraps a workflow handler with input/output JSON schema validation via `@empyria/common`.                                                                                                                                             |
+| [lib/Endpoint.js](./lib/Endpoint.js)     | `serveEndpoint` — serves services/workflows over HTTP/2 without registering itself or deleting its deployment on exit (for a supervisor that registers the address).                                                                                                                                            |
+| [lib/Security.js](./lib/Security.js)     | Who may call a service: `resolveIdentityKeys` (Restate request identity keys from options or the environment, with a required switch; used by `serveEndpoint`/`setupRestate`) and `withPrivate` (`private: true` on a definition, used by the definers). See [Protecting an endpoint](#protecting-an-endpoint). |
+| [lib/Health.js](./lib/Health.js)         | The health server of `serveEndpoint`/`setupRestate` (HTTP/1.1, a port of its own): `/health/liveness`, `/health/readiness`, `/health`, and the service's own `healthCheck` run in the background. See [Health](#health).                                                                                        |
+| [lib/Telemetry.js](./lib/Telemetry.js)   | Optional OpenTelemetry tracing, off unless the environment configures it: `withTracing` (used by the definers), `startTelemetry` (used by `serveEndpoint`/`setupRestate`), and `setSpanAttributes`/`addSpanEvent` for library code. See [Tracing](#tracing).                                                    |
 
 ## Agents: `@empyria/restate/agent`
 
@@ -141,6 +143,89 @@ renamed handler cannot resume.
 To serve without registering: when something else owns registration (a supervisor that registers a process's address once and restarts the process), use
 `serveEndpoint({port, services})` instead: it only serves. Invocations already running on a deployment are pinned to its
 address, so the deployment must survive the process stopping and come back at the same address.
+
+### Health
+
+`serveEndpoint` and `setupRestate` serve the endpoint's health over HTTP/1.1 on a port of its own (the Restate endpoint
+speaks HTTP/2 only, which Nomad's checks and most load balancers' cannot): `healthPort`, else `HEALTH_PORT`, else the
+endpoint's port + 1. A port that was asked for must be free or the start fails; a derived one that is taken is logged and
+the endpoint serves without health.
+
+| Path                | 200 when                                                                                  | For                             |
+| ------------------- | ----------------------------------------------------------------------------------------- | ------------------------------- |
+| `/health/liveness`  | the process answers                                                                       | restarting a process that hangs |
+| `/health/readiness` | started, not stopping, registered (`setupRestate`), and `healthCheck` does not say `fail` | taking a copy out of rotation   |
+| `/health`           | as readiness                                                                              | people, simple probes           |
+
+Otherwise 503. The status code is the answer; the body is a small JSON for people:
+`{ "status": "ok" | "unavailable", "reason"?, "check"?: { "status", "checks"?, "output"? } }` (and the deployment and services
+for `setupRestate`).
+
+What only the service knows, it says in `healthCheck`: can it do its job right now (its database, its model provider, its
+queue).
+
+```js
+serveEndpoint({
+	port,
+	services,
+	healthCheck: async ({ signal }) => {
+		const ok = await db.ping({ signal })
+		return { status: ok ? 'pass' : 'fail', checks: { mongo: { status: ok ? 'pass' : 'fail' } } }
+	},
+})
+```
+
+- It is called in the background every `healthCheckIntervalMs` (5 s), never per probe, so a probe costs nothing and a slow
+  check never makes one time out.
+- `pass` and `warn` are ready, `fail` is not. A throw, an answer without one of those, or no answer within
+  `healthCheckTimeoutMs` (2 s) is `fail`; `signal` (an `AbortSignal`) is aborted then, so pass it to what the check waits on.
+  A result older than three intervals is not trusted.
+- It never touches liveness: a dependency that is down takes every copy out of rotation, it does not restart them all.
+- Without it the endpoint is ready once it listens.
+- Every change of readiness is logged and, when tracing is on, is a span `health.change` (ERROR when not ready), with the
+  status, reason and check status as attributes, never the output text.
+
+`setupRestate`'s `healthCheckFn(req, res, state)` still takes over the whole health port when given (and `healthCheck` is
+not used then). Before this, its liveness was 503 until the deployment registered; it is now 200 whenever the process
+answers.
+
+### Protecting an endpoint
+
+A Restate service is an HTTP/2 server that Restate calls, so anything that can reach its address can call it too. Two
+settings close that. Neither puts a token inside a handler. Together they are the recommended minimum for every service:
+request identity with `RESTATE_IDENTITY_REQUIRED=true` on every endpoint, and `private: true` on every service that is
+only a step of a workflow. Request identity is a signature, not encryption: it proves who calls, it does not hide content.
+
+**Request identity (who may call the endpoint).** Restate signs every request it sends, discovery included. Give the
+endpoint the public key and it answers 401 to everything else:
+
+```bash
+RESTATE_IDENTITY_KEYS=publickeyv1_...   # one or more, separated by commas or whitespace
+RESTATE_IDENTITY_REQUIRED=true          # refuse to start without a key
+```
+
+or `serveEndpoint({ port, services, identityKeys: ['publickeyv1_...'], requireIdentity: true })`; `setupRestate` takes the
+same two options, and an option wins over its variable. Set `RESTATE_IDENTITY_REQUIRED=true` wherever the endpoint must be
+protected: without it a missing key only means the SDK's warning and an open endpoint. A value that is not a v1 public key
+is refused at startup. The Restate server signs once it has a private key (`request-identity-private-key-pem-file`, or
+`RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE`: an ed25519 key in PKCS#8 PEM) and logs the matching public key at startup.
+A signature is bound to the path it was made for.
+
+**Private services (what may be started from outside).** `private: true` on a definition keeps it off Restate's ingress:
+only other services can call it.
+
+```js
+const riskAssessment = defineService({
+	name: 'RiskAssessment',
+	private: true,
+	handlers: { assess },
+})
+const onboarding = defineWorkflow({ name: 'Onboarding', handlers: { run } }) // the one way in
+```
+
+Use it for the steps of a workflow that must not be run on their own. It needs Restate 1.4 or newer. The signature says
+"Restate called"; it does not say who asked Restate, so the ingress itself still belongs behind a gateway or a private
+network.
 
 ### Tracing
 

@@ -11,3 +11,7 @@ export * from './lib/Pubsub.js'
 export * from './lib/Endpoint.js'
 
 export * from './lib/Telemetry.js'
+
+export * from './lib/Security.js'
+
+export * from './lib/Health.js'
