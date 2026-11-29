@@ -96,6 +96,14 @@ with `CronJobInitiator.create`: it generates a new random job ID on every call, 
 `ensure` compares the normalised request (`cronExpression`, `service`, `method`, `key`, `payload`) and only reschedules
 when it changed. A change here must keep `initiate`, `execute` and `cancel` behaving as before.
 
+**A job is a chain, and `ensure` heals a broken one.** Each `execute` sends the next `execute` to itself with a delay and stores
+its id and time. Durable, so a restart loses nothing; but if that one pending `execute` is killed, cancelled or purged (an
+operator in the UI or CLI), nothing sends another, while the stored state still names it. So `ensure` takes a job whose next run
+is more than `staleAfterMs` in the past (default `STALE_AFTER_MS`, a minute; per instance through `defineCronJob`) for dead:
+it cancels the stale id (harmless when it is gone, and it stops a late one from running twice) and schedules again. A job
+whose time cannot be read (no `next_execution_at` and no parsable `next_execution_time`) is left alone. `ensure` is cheap and
+idempotent, so a consumer may call it as often as it likes (on every start, on every pass of a watcher) to keep its jobs alive.
+
 The object and the initiator are made by factories: `defineCronJob({ name, options, jobStateName })` and
 `defineCronJobInitiator({ name, cronJob })`. `cronJob` and `cronJobInitiator` are their default instances (`CronJob`,
 `CronJobInitiator`) and must stay as they are: consumers register them and have jobs stored under those names.

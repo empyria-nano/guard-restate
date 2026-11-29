@@ -10,6 +10,7 @@ import {
 	cancelCronJob,
 	setJobStateName,
 	JOB_STATE_NAME,
+	STALE_AFTER_MS,
 } from '../lib/Cron.js'
 import { TerminalError } from '@restatedev/restate-sdk'
 
@@ -195,6 +196,63 @@ describe('cronJob.ensure', () => {
 		}
 		expect(await cronJob.object.ensure(ctx, same)).toBe(existing)
 		expect(ctx.sets).toEqual([])
+	})
+
+	// A job is a chain: each execute schedules the next. If the pending execute is killed, cancelled or purged, nothing sends
+	// another, and the stored state still names it: ensure must not take that for a living job.
+	test('a job whose next run is long past is dead: it is scheduled again, the stale run cancelled first', async () => {
+		const existing = {
+			request,
+			next_execution_time: 'T',
+			next_execution_at: Date.now() - STALE_AFTER_MS - 5_000,
+			next_execution_id: 'inv-dead',
+		}
+		const ctx = makeSchedulingCtx({ existing })
+		const state = await cronJob.object.ensure(ctx, request)
+		expect(ctx.cancelled).toEqual(['inv-dead'])
+		expect(state.next_execution_id).toBe('exec-inv-1')
+		expect(state.next_execution_at).toBeGreaterThan(Date.now() - 1_000)
+		expect(ctx.sets).toEqual([[JOB_STATE_NAME, state]])
+	})
+
+	test('a run that is only just due is not dead: it is on its way', async () => {
+		const existing = {
+			request,
+			next_execution_time: 'T',
+			next_execution_at: Date.now() - 2_000,
+			next_execution_id: 'inv-due',
+		}
+		const ctx = makeSchedulingCtx({ existing })
+		expect(await cronJob.object.ensure(ctx, request)).toBe(existing)
+		expect(ctx.cancelled).toEqual([])
+	})
+
+	test('state from before next_execution_at is judged by next_execution_time; unreadable time is left alone', async () => {
+		const old = new Date(Date.now() - STALE_AFTER_MS - 5_000).toString()
+		const stale = { request, next_execution_time: old, next_execution_id: 'inv-old-format' }
+		const ctx = makeSchedulingCtx({ existing: stale })
+		await cronJob.object.ensure(ctx, request)
+		expect(ctx.cancelled).toEqual(['inv-old-format'])
+
+		const unreadable = { request, next_execution_time: 'T', next_execution_id: 'inv-unknown' }
+		const kept = makeSchedulingCtx({ existing: unreadable })
+		expect(await cronJob.object.ensure(kept, request)).toBe(unreadable)
+		expect(kept.cancelled).toEqual([])
+	})
+
+	test('staleAfterMs is the instance own, and must be a whole number of ms', async () => {
+		const strict = defineCronJob({ name: 'StrictCron', staleAfterMs: 0 })
+		const existing = {
+			request,
+			next_execution_time: 'T',
+			next_execution_at: Date.now() - 1_000,
+			next_execution_id: 'inv-late',
+		}
+		const ctx = makeSchedulingCtx({ existing })
+		await strict.object.ensure(ctx, request)
+		expect(ctx.cancelled).toEqual(['inv-late'])
+		for (const bad of [-1, 1.5, '60000'])
+			expect(() => defineCronJob({ name: 'BadCron', staleAfterMs: bad })).toThrow(TypeError)
 	})
 
 	test('a changed schedule cancels the pending run and schedules the new one under the same job', async () => {
