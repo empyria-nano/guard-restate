@@ -89,6 +89,16 @@ scheme and any mapping are the caller's to state. `parseServiceURL` validates it
 ports, installs process-wide `SIGTERM`/`SIGINT` handlers, and its returned `forceClose` calls
 `process.exit()` — none of which are safe to exercise in-process in a test run.
 
+## Flow control (`setLimitRules`)
+
+`setLimitRules` upserts Restate's rule book (`PUT /limits/rules`, atomic, idempotent: the same rules keep their version), and
+`isLimitKeyPart` says whether a value can be a scope or a limit-key level as it is (`[a-zA-Z0-9_.-]`, 1 to 36). Verified on a live
+1.8.1 server, and the reason the doc comment says so: **an invocation holds its concurrency slot only while it runs**. One that
+waits is suspended after the service's `inactivityTimeout` (1 minute by default) and its slot goes to the next one; when its
+wait ends it queues again (`ready`) until a slot frees. A service whose waiting invocations must keep their slot (a lock held
+across a wait) sets `inactivityTimeout` longer than its longest wait; such an invocation then also keeps its slot across a
+restart of the service (it is replayed back to its wait).
+
 ## Cron jobs
 
 `CronJob.ensure` is the idempotent entry point (`ensureCronJob` is its ingress client). Never make a boot-time scheduler

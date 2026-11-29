@@ -7,6 +7,8 @@ import {
 	CHILD_KEY_SEPARATOR,
 	listServices,
 	queryRestate,
+	setLimitRules,
+	isLimitKeyPart,
 	deleteDeployment,
 	invocationCommand,
 	clearObjectState,
@@ -225,6 +227,66 @@ describe('queryRestate', () => {
 		await expect(
 			queryRestate({ restateAdminURL: 'http://admin', sql: 'SELECT 1' }),
 		).rejects.toThrow(restate.TerminalError)
+	})
+})
+
+describe('setLimitRules', () => {
+	test('PUTs the rules to /limits/rules as Restate takes them, and answers what it stored', async () => {
+		const stored = [{ pattern: 'agents', limits: { concurrency: 4 }, version: 1 }]
+		globalThis.fetch = mock(async (url, init) => {
+			expect(String(url)).toBe('http://admin/limits/rules')
+			expect(init.method).toBe('PUT')
+			expect(JSON.parse(init.body)).toEqual([
+				{ pattern: 'agents', limits: { concurrency: 4 }, description: 'all agents' },
+				{ pattern: 'agents/*', limits: { concurrency: 1 } },
+				{ pattern: 'tools/*/x', limits: { concurrency: null } },
+			])
+			return jsonResponse(stored)
+		})
+		expect(
+			await setLimitRules({
+				restateAdminURL: 'http://admin',
+				rules: [
+					{ pattern: 'agents', concurrency: 4, description: 'all agents' },
+					{ pattern: 'agents/*', concurrency: 1 },
+					{ pattern: 'tools/*/x', concurrency: null },
+				],
+			}),
+		).toEqual(stored)
+	})
+
+	test('refuses a pattern or a limit Restate would not take, before calling it', async () => {
+		globalThis.fetch = mock(async () => jsonResponse([]))
+		for (const rules of [
+			[],
+			[{ pattern: 'a/b/c/d', concurrency: 1 }],
+			[{ pattern: 'bad key', concurrency: 1 }],
+			[{ pattern: '', concurrency: 1 }],
+			[{ pattern: 'agents', concurrency: 0 }],
+			[{ pattern: 'agents', concurrency: 1.5 }],
+		])
+			await expect(setLimitRules({ restateAdminURL: 'http://admin', rules })).rejects.toThrow(
+				TypeError,
+			)
+		expect(globalThis.fetch).not.toHaveBeenCalled()
+	})
+
+	test('a refusal from Restate is a TerminalError', async () => {
+		globalThis.fetch = mock(async () => jsonResponse(null, false))
+		await expect(
+			setLimitRules({
+				restateAdminURL: 'http://admin',
+				rules: [{ pattern: 'a', concurrency: 1 }],
+			}),
+		).rejects.toThrow(restate.TerminalError)
+	})
+})
+
+describe('isLimitKeyPart', () => {
+	test('what Restate takes as a scope or a level of a limit key', () => {
+		for (const ok of ['repo', 'a.b_c-1', 'x'.repeat(36)]) expect(isLimitKeyPart(ok)).toBe(true)
+		for (const bad of ['', '*', 'a b', 'a/b', 'x'.repeat(37), 'ü', null, 7])
+			expect(isLimitKeyPart(bad)).toBe(false)
 	})
 })
 
