@@ -9,6 +9,9 @@ import {
 	queryRestate,
 	setLimitRules,
 	isLimitKeyPart,
+	REQUEST_TIMEOUT_MS,
+	CALL_TIMEOUT_MS,
+	WAIT_TIMEOUT_MS,
 	deleteDeployment,
 	invocationCommand,
 	clearObjectState,
@@ -227,6 +230,92 @@ describe('queryRestate', () => {
 		await expect(
 			queryRestate({ restateAdminURL: 'http://admin', sql: 'SELECT 1' }),
 		).rejects.toThrow(restate.TerminalError)
+	})
+})
+
+// A server that accepts and never answers: the call must fail at its time limit, not wait for ever.
+describe('every call has a time limit', () => {
+	const hanging = () =>
+		mock(
+			(_url, init) =>
+				new Promise((_resolve, reject) => {
+					init?.signal?.addEventListener('abort', () => reject(init.signal.reason))
+				}),
+		)
+
+	test('the defaults: 10 s for a request, 30 s for a call that waits for its handler, 10 min to wait for a run', () => {
+		expect([REQUEST_TIMEOUT_MS, CALL_TIMEOUT_MS, WAIT_TIMEOUT_MS]).toEqual([
+			10_000, 30_000, 600_000,
+		])
+	})
+
+	test.each([
+		[
+			'queryRestate',
+			() => queryRestate({ restateAdminURL: 'http://admin', sql: 'SELECT 1', timeoutMs: 20 }),
+		],
+		['listServices', () => listServices({ restateAdminURL: 'http://admin', timeoutMs: 20 })],
+		[
+			'getInvocationOutput',
+			() =>
+				getInvocationOutput({
+					restateURL: 'http://ingress',
+					invocationId: 'inv_1',
+					timeoutMs: 20,
+				}),
+		],
+		[
+			'sendMessage',
+			() =>
+				sendMessage({
+					restateURL: 'http://ingress',
+					name: 'S',
+					message: 'm',
+					payload: {},
+					timeoutMs: 20,
+				}),
+		],
+		[
+			'waitForInvocation',
+			() =>
+				waitForInvocation({
+					restateURL: 'http://ingress',
+					invocationId: 'inv_1',
+					timeoutMs: 20,
+				}),
+		],
+	])('%s fails when the server does not answer in time', async (_name, call) => {
+		globalThis.fetch = hanging()
+		const started = Date.now()
+		await expect(call()).rejects.toMatchObject({ name: 'TimeoutError' })
+		expect(Date.now() - started).toBeLessThan(2_000)
+	})
+
+	test('without timeoutMs a call still carries a signal: the default', async () => {
+		let signal
+		globalThis.fetch = mock(
+			async (_url, init) => ((signal = init.signal), jsonResponse({ rows: [] })),
+		)
+		await queryRestate({ restateAdminURL: 'http://admin', sql: 'SELECT 1' })
+		expect(signal).toBeInstanceOf(AbortSignal)
+		expect(signal.aborted).toBe(false)
+	})
+
+	test('polling gives up at its deadline, each look with a time limit of its own', async () => {
+		const signals = []
+		globalThis.fetch = mock(
+			async (_url, init) => (signals.push(init.signal), new Response('', { status: 470 })),
+		)
+		await expect(
+			pollInvocation({
+				restateURL: 'http://ingress',
+				invocationId: 'inv_1',
+				intervalMs: 5,
+				timeoutMs: 30,
+			}),
+		).rejects.toThrow('did not end within 30 ms')
+		expect(signals.length).toBeGreaterThan(0)
+		expect(signals.every((sig) => sig instanceof AbortSignal)).toBe(true)
 	})
 })
 

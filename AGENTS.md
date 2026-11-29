@@ -89,6 +89,15 @@ scheme and any mapping are the caller's to state. `parseServiceURL` validates it
 ports, installs process-wide `SIGTERM`/`SIGINT` handlers, and its returned `forceClose` calls
 `process.exit()` — none of which are safe to exercise in-process in a test run.
 
+## Every call has a time limit
+
+Every `fetch` in `lib/Admin.js` passes `signal: AbortSignal.timeout(timeoutMs)`, so a Restate that accepts a connection and never
+answers fails the call instead of holding it for ever. Defaults: `REQUEST_TIMEOUT_MS` (10 s) for the admin API, one-way sends and
+output reads; `CALL_TIMEOUT_MS` (30 s) for `sendMessage` (it waits for the handler's answer) and `registerDeployment` (Restate
+calls the service back); `WAIT_TIMEOUT_MS` (10 min) for `waitForInvocation` and `pollInvocation` (which also has an overall
+deadline). Each function takes `timeoutMs`. Inside a handler a timeout is an ordinary error, which Restate retries: this matters
+most in a service whose `inactivityTimeout` is long (Restate's own abort then comes late or never). A new call gets a limit too.
+
 ## Flow control (`setLimitRules`)
 
 `setLimitRules` upserts Restate's rule book (`PUT /limits/rules`, atomic, idempotent: the same rules keep their version), and
