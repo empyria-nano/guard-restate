@@ -1,6 +1,6 @@
 {
 	"name": "@empyria/restate",
-	"version": "0.4.46",
+	"version": "0.4.47",
 	"description": "Restate.dev helpers for the Empyria nanoservice framework",
 	"license": "MIT",
 	"author": "Imre Fazekas <imre.fazekas@icloud.com>",
@@ -45,12 +45,12 @@
 		"croner": "11.0.1"
 	},
 	"devDependencies": {
-		"@ai-sdk/openai-compatible": "3.0.96",
-		"@ai-sdk/provider": "4.0.39",
+		"@ai-sdk/openai-compatible": "3.0.98",
+		"@ai-sdk/provider": "4.0.40",
 		"@restatedev/restate-server": "1.8.1",
-		"ai": "7.0.184",
-		"oxfmt": "0.80.0",
-		"oxlint": "1.95.0"
+		"ai": "7.0.187",
+		"oxfmt": "0.81.0",
+		"oxlint": "1.96.0"
 	},
 	"peerDependencies": {
 		"@ai-sdk/openai-compatible": "^3.0.60",

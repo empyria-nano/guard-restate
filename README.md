@@ -124,6 +124,11 @@ schedules its runs on itself, so several may share an endpoint. A job lives on t
 Cron expressions are `croner` patterns (five fields, or six with seconds for tests). The target handler is sent the
 `payload` as its input, or no input when there is none.
 
+**Time zone.** A request may name `timezone`, an IANA name (`Europe/Zurich`): the expression's hours are then on that clock,
+daylight saving included, so `0 6 * * *` runs at 06:00 in Zurich in winter and in summer. Without it they are on the
+machine's clock, which in a container is usually UTC. A zone the runtime does not know is refused (a terminal 400). The zone
+is part of the request: `ensure` with another zone replaces the job's schedule, as another expression does.
+
 ### Serving and registering an endpoint
 
 `setupRestate({ restateAdminURL, serviceURL: 'https://agent-service.internal:9080', services })` takes one complete URL, the

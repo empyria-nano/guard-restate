@@ -40,7 +40,7 @@ describe('cronJobInitiator.create', () => {
 
 // Every cronJob handler that schedules a next run needs the same "date/objectSendClient/set"
 // wiring; this factory keeps the mocked context consistent across tests.
-function makeSchedulingCtx({ existing } = {}) {
+function makeSchedulingCtx({ existing, now } = {}) {
 	const sets = []
 	const cancelled = []
 	return {
@@ -48,7 +48,7 @@ function makeSchedulingCtx({ existing } = {}) {
 		cancelled,
 		cancel: (invocationId) => cancelled.push(invocationId),
 		get: async () => existing,
-		date: { now: async () => Date.now() },
+		date: { now: async () => now ?? Date.now() },
 		key: 'job-1',
 		objectSendClient: () => ({
 			execute: () => ({ invocationId: Promise.resolve('exec-inv-1') }),
@@ -289,12 +289,109 @@ describe('cronJob.ensure', () => {
 		}
 	})
 
+	test('a changed time zone replaces the job, as a changed schedule does', async () => {
+		const existing = { request, next_execution_time: 'T', next_execution_id: 'inv-old' }
+		const ctx = makeSchedulingCtx({ existing })
+		const state = await cronJob.object.ensure(ctx, { ...request, timezone: 'Europe/Zurich' })
+		expect(ctx.cancelled).toEqual(['inv-old'])
+		expect(state.request.timezone).toBe('Europe/Zurich')
+	})
+
+	test('a time zone the runtime does not know is refused (400) and leaves an existing job alone', async () => {
+		const existing = { request, next_execution_time: 'T', next_execution_id: 'inv-old' }
+		for (const timezone of ['Mars/Olympus', '', 3]) {
+			const ctx = makeSchedulingCtx({ existing })
+			const error = await cronJob.object.ensure(ctx, { ...request, timezone }).catch((e) => e)
+			expect(error).toBeInstanceOf(TerminalError)
+			expect(error.code).toBe(400)
+			expect(error.message).toContain('IANA time zone')
+			expect(ctx.cancelled).toEqual([])
+			expect(ctx.sets).toEqual([])
+		}
+	})
+
 	test('an invalid cron expression is a terminal error and leaves an existing job alone', async () => {
 		const ctx = makeSchedulingCtx()
 		await expect(
 			cronJob.object.ensure(ctx, { ...request, cronExpression: 'not a cron' }),
 		).rejects.toThrow(TerminalError)
 		expect(ctx.sets).toEqual([])
+	})
+})
+
+describe('time zone', () => {
+	const at = (iso) => Date.parse(iso)
+	const nextRun = async (now, timezone) => {
+		const request = {
+			cronExpression: '0 6 * * *',
+			service: 'Reports',
+			method: 'run',
+			...(timezone ? { timezone } : {}),
+		}
+		const state = await cronJob.object.ensure(makeSchedulingCtx({ now: at(now) }), request)
+		return new Date(state.next_execution_at).toISOString()
+	}
+
+	test('06:00 in Zurich is 05:00 UTC in winter and 04:00 UTC in summer', async () => {
+		expect(await nextRun('2026-11-26T04:30:00Z', 'Europe/Zurich')).toBe(
+			'2026-11-26T05:00:00.000Z',
+		)
+		expect(await nextRun('2026-07-01T03:30:00Z', 'Europe/Zurich')).toBe(
+			'2026-07-01T04:00:00.000Z',
+		)
+		// once 06:00 has passed there, the next run is the next day's
+		expect(await nextRun('2026-11-26T05:30:00Z', 'Europe/Zurich')).toBe(
+			'2026-11-27T05:00:00.000Z',
+		)
+	})
+
+	test('across the change to summer time, the run stays at 06:00 on the local clock', async () => {
+		// 29 March 2026: clocks go from 02:00 to 03:00 in Zurich
+		expect(await nextRun('2026-03-28T05:30:00Z', 'Europe/Zurich')).toBe(
+			'2026-03-29T04:00:00.000Z',
+		)
+	})
+
+	test('UTC and another zone are their own clocks', async () => {
+		expect(await nextRun('2026-11-26T04:30:00Z', 'UTC')).toBe('2026-11-26T06:00:00.000Z')
+		expect(await nextRun('2026-11-26T04:30:00Z', 'America/New_York')).toBe(
+			'2026-11-26T11:00:00.000Z',
+		)
+	})
+
+	test('the job keeps its zone, and every later run is on the same clock', async () => {
+		const request = {
+			cronExpression: '0 6 * * *',
+			service: 'Reports',
+			method: 'run',
+			timezone: 'Europe/Zurich',
+		}
+		const first = await cronJob.object.ensure(
+			makeSchedulingCtx({ now: at('2026-11-26T04:30:00Z') }),
+			request,
+		)
+		expect(first.request.timezone).toBe('Europe/Zurich')
+		const sent = []
+		const ctx = {
+			...makeSchedulingCtx({ existing: first, now: at('2026-11-26T05:00:01Z') }),
+			genericSend: (call) => sent.push(call),
+		}
+		await cronJob.object.execute(ctx)
+		expect(sent).toHaveLength(1)
+		expect(new Date(ctx.sets[0][1].next_execution_at).toISOString()).toBe(
+			'2026-11-27T05:00:00.000Z',
+		)
+	})
+
+	test('initiate checks the zone too', async () => {
+		const error = await cronJob.object
+			.initiate(makeSchedulingCtx(), {
+				cronExpression: '0 6 * * *',
+				timezone: 'Nowhere/Land',
+			})
+			.catch((e) => e)
+		expect(error).toBeInstanceOf(TerminalError)
+		expect(error.code).toBe(400)
 	})
 })
 
