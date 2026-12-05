@@ -4,7 +4,7 @@ Restate.dev helpers for **Empyria**, a nanoservice framework built primarily on 
 an Admin API client, a dynamic-dispatch service, cron-driven workflow scheduling, and
 schema validation for workflow handlers.
 
-Targets Restate server `1.8.x` and `@restatedev/restate-sdk` `1.18.x` (pinned in `package.json`) —
+Targets Restate server `1.8.x` and `@restatedev/restate-sdk` `1.19.x` (pinned in `package.json`; 1.19.0 verified live on server 1.8.1) —
 check both when touching version pins; the SDK's own version numbering runs well ahead of the
 server's, so "latest" is not the right default here.
 
@@ -34,6 +34,71 @@ root without them installed. Never import `lib/agent/` from a root-exported modu
 Agent tests use `fakeCtx` from `lib/testing/Fakes.js` (exported as `@empyria/restate/testing`; `test/agent/fakes.js` re-exports it), which mimics the journal's JSON round trip
 and a bounded `ctx.run` turning an exhausted retry into a `TerminalError` — keep it in step
 with the real SDK behaviour when touching either.
+
+## Harness entry point (`lib/harness/`)
+
+`lib/harness/` wraps `@restatedev/harness` and is exported only through `@empyria/restate/harness` ([harness.js](./harness.js)),
+never from [index.js](./index.js) or `agent.js`. `@restatedev/harness`, `@restatedev/restate-sdk-gen` and `zod` are **optional**
+peer dependencies (and devDependencies for the tests), like the AI SDK for `lib/agent/`.
+
+- **Bun.** `@restatedev/harness` 0.4 does not import under Bun: `code-mode/guest.js` reads `variant.default` of a CommonJS module
+  in a top-level `await`, and Bun (honouring `__esModule`) hands over `exports.default` itself. `lib/harness/BunCompat.js`
+  `require`s the same module first and gives the variant a self-referencing `default`. It must stay **synchronous** (with a
+  top-level `await`, Bun evaluated the harness before it finished) and must be `harness.js`'s **first** import; nothing in
+  `lib/harness/` may be imported from elsewhere ahead of it. Re-check when bumping the harness, and drop it once fixed upstream.
+- **Hosting.** Harness operations run inside our ordinary async handlers through `execute(ctx, gen(...))` of
+  `@restatedev/restate-sdk-gen`, so `defineService`/`defineObject`/`withValidation` are unchanged. Shared handlers publish their
+  schemas through their own options (`shared()` in `Agent.js`).
+- **The zod adapter (`Schema.js`).** The harness only calls `z.toJSONSchema` and `safeParse`. `schema()` carries our JSON Schema
+  as metadata and validates in a refinement. `.meta()` must be the **last** call: a refinement returns a copy without the
+  metadata. A transform is not an option: the harness converts an agent's `output` without `io: 'input'`. zod's metadata
+  registry is shared by every zod copy in the process (the harness had its own 4.6.7 next to ours): keep it that way when bumping.
+- **Verified on a live 1.8.1 server** (`bun run test:live`): state an exclusive `ask` sets is visible to shared handlers during
+  the turn (`status`, `steer`, `interrupt` rely on it); a steering signal arrives as a user message; an interrupt ends the run
+  `interrupted` with its reason; MCP and discovered tools come `deferred` from the harness, our wrappers make them visible;
+  a discovered handler's arguments are `{input}` (plus `key` for objects); an external conversation store gets keys under
+  `<service>/<key>/` only and `history` reads it back; a typed skill's sub-agent runs only for valid input and gets the skill as
+  instructions; `maxOutputTokens` from `modelLimits` reaches the model request; a `genHandler` object keeps sdk-gen `state()`.
+- `ask` clears `running` and the pending requests in a `finally`, so a stopped or failed turn leaves none behind. `answer`
+  resolves only a request that is pending and of the right kind; the harness's own approval signal has neither check nor timeout.
+- `withValidation(..., {tool})` publishes handler metadata `restate.dev/agent`, which is how the harness's discovery finds tools.
+- **Defaults.** `HARNESS_AGENT_DEFAULTS` (code mode off, `maxSteps: 30`) goes under every agent's own options, `skillTool`'s
+  sub-agents included. Model limits are not a default: the harness assumes a 200,000-token window, so agents spread
+  `harnessModelOptions(env, {limit})` (`{context, output}` as fluamus' `llm-endpoints.json` keeps them, else
+  `MODEL_CONTEXT_WINDOW` / `MODEL_OUTPUT_TOKENS` from `process.env`, since `readLlmEnv` keeps only three keys).
+- **`history` with a store of its own** calls `conversation(null)`: it has no request. `externalConversation` scopes its keys by
+  the handler's own service and key (`handlerRequest()`), so it finds the session either way; a backend without `page` shows none.
+- **`skillTool`** wraps the harness's `agentTool` and calls its `execute` with `{task}` built from the typed input. Keep it
+  that way: `agentTool` counts the sub-agent's usage in the parent's, forwards progress and approvals, and refuses a fork, all
+  through internals that a copy would lose. The skill's files are read in one journaled `run` per turn.
+- **Generator handlers.** `withValidation` and `withContracts` (so every definer) refuse a `function*`: Restate would record
+  the iterator it returns. `genHandler` (harness entry, since it needs sdk-gen) bridges it through `execute(ctx, gen(...))`;
+  the generator must not touch `ctx`, sdk-gen owns the journal there.
+- **Never read `handlerRequest().key` directly**: it throws in a service ("this handler type doesn't support key()"). Use
+  `requestKey()` (Handler.js), which answers `undefined` there. It bit the stateless agent runner: inside a harness hook a
+  `TerminalError` does not fail the run, it reaches the model as a note, so the guard was never called and the answer was
+  rejected on every step until `maxSteps`.
+- **Errors inside hooks.** The harness turns a `TerminalError` thrown in `afterRun` into a note for the model, and one in
+  `beforeTool`/`afterTool` into the call's error result (`guardrail_failed`; the original result is dropped, so a failing
+  redaction fails closed). Only `AgentTerminalError` (and plain errors, which Restate retries) end the run: that is why
+  `onError`/`onReject: 'fail'` throw `AgentTerminalError`.
+
+## Agent runner and guardrails (`Runner.js`, `AgentSpec.js`, `Guardrails.js`)
+
+Design and decisions: [docs/agent-guardrails.md](./docs/agent-guardrails.md). Keep these true:
+
+- **The runner decides, the spec picks.** Models, skill store, context, MCP servers (and their claims schema and header),
+  service and guard allowlists, patterns: all set in `defineAgentRunner`, read once when it is defined. A spec naming
+  anything else is refused by `specProblems` with every problem at once; nothing is skipped, nothing connects first.
+- **No regular expressions from a spec.** Matchers are anchored globs (at most 8 wildcards), literal substrings, or names in
+  the runner's pattern catalogue (`RegExp` with `g`, checked by `checkPatterns`). `redact` takes only a named pattern, so its
+  marker says `[redacted:<name>]`. Matching uses `String#search` so a shared global RegExp keeps no `lastIndex` state.
+- **Guards fail closed.** `onError` and `onReject` have no `allow`. A guard is called only if it is on the runner's allowlist
+  and its handler carries `restate.dev/guard` (checked through the Admin API, journaled, at `configure` and every turn).
+- **Tool entries keep `permissions` semantics**: among `allow`/`deny`/`ask` the last match decides; guard entries on `tool`
+  then run in order, for an allowed call only. A spec's `permissions` are turned into such entries (`permissionEntries`).
+- **The spec is part of the recorded input or state**, so rules decide the same on replay; only a deployment changes a rule.
+- `createModel` replaces `llm` (another provider; the live test's scripted model).
 
 ## Keep this package generic
 

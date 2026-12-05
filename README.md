@@ -73,6 +73,137 @@ bun add ai @ai-sdk/openai-compatible @ai-sdk/provider
 | [lib/agent/Errors.js](./lib/agent/Errors.js) | `toRestateLLMError` (AI SDK error → terminal / `RetryableError` / transient) and the default retry policies for LLM steps, tool steps and the agent invocation.                                                                                                                                             |
 | [lib/agent/Model.js](./lib/agent/Model.js)   | `createModel` — AI SDK model for an OpenAI-compatible endpoint (e.g. Bifrost).                                                                                                                                                                                                                              |
 
+## Agents on Restate Harness: `@empyria/restate/harness`
+
+[`@restatedev/harness`](https://github.com/restatedev/harness) agents as Restate building blocks, with **our** JSON Schemas and
+validation instead of zod, and the parts the harness leaves to each application (session handlers, approvals with a timeout,
+questions, planning, permissions, skills, MCP with headers, services as tools, progress). Every model call and tool call is its
+own journaled step. A separate entry point; it needs the optional peers `@restatedev/harness`, `@restatedev/restate-sdk-gen` and
+`zod` (plus `@ai-sdk/openai-compatible` for `harnessModel`):
+
+```bash
+bun add @restatedev/harness @restatedev/restate-sdk-gen zod @ai-sdk/openai-compatible
+```
+
+**Import the harness only from here.** `@empyria/restate/harness` re-exports the harness's own building blocks (`agent`,
+`agentTool`, `handoff`, `Conversation`, `ToolError`, …) and must load before it: under Bun, `@restatedev/harness` 0.4 fails to
+import at all (its code mode reads a CommonJS default the way only Node hands it over), and this entry fixes that first
+([lib/harness/BunCompat.js](./lib/harness/BunCompat.js)).
+
+```js
+import {
+	defineHarnessAgent,
+	harnessModelOptions,
+	asyncTool,
+	planTool,
+	questionTool,
+	permissions,
+	mcpToolSet,
+	textSkills,
+	skillTool,
+} from '@empyria/restate/harness'
+import { defineSchema, string, bool } from '@empyria/common'
+import { readLlmEnv } from '@empyria/restate/agent'
+
+const runTests = asyncTool({
+	description: 'Run the test suite.',
+	input: defineSchema({}),
+	output: defineSchema({ passed: bool(), log: string() }),
+	background: true,
+	async execute() {
+		return sandbox.exec('npm test')
+	},
+})
+
+export const Helper = defineHarnessAgent({
+	name: 'Helper',
+	memory: 'session', // a virtual object per session
+	output: defineSchema({ summary: string() }), // the structured answer, checked
+	*agent(input) {
+		// a generator may yield* operations first
+		const mcp = yield* mcpToolSet({
+			's3-storage': { url: S3_MCP, headers: { 'x-fluamus-claims': claims } },
+		})
+		// a skill with assets/input.schema.json + output.schema.json, as a typed tool run by a sub-agent
+		const quote = yield* skillTool({
+			skill: 'fx-quote',
+			readText: (key) => s3.getObject(key),
+			agent: { model },
+		})
+		return {
+			// the model and its limits: {context, output} as in llm-endpoints.json, else MODEL_CONTEXT_WINDOW / MODEL_OUTPUT_TOKENS
+			...harnessModelOptions(readLlmEnv(), { model: input.model, limit: input.limit }),
+			tools: { ...mcp.tools, runTests, quote, plan: planTool(), ask: questionTool() },
+			skills: textSkills({
+				names: ['js-engine-detection'],
+				readText: (key) => s3.getObject(key),
+			}),
+			...permissions([{ tool: 'runTests', effect: 'ask', reason: 'Runs on shared CI' }]),
+			close: mcp.close,
+		}
+	},
+})
+// curl :8080/Helper/<session>/ask --json '{"prompt":"…"}'   ·   status · steer · interrupt · answer · history · reset
+```
+
+| Module                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [lib/harness/Schema.js](./lib/harness/Schema.js)               | `schema(jsonSchema)`: our JSON Schema as the zod schema the harness asks for. The model is shown our schema unchanged (carried as zod metadata) and `@empyria/common`'s validator decides (a refinement), defaults included. `agentOutput`, `jsonChecker`.                                                                                                                                                                                                |
+| [lib/harness/Tools.js](./lib/harness/Tools.js)                 | `asyncTool`, `tool`, `handlerTool` with `input` **and `output`** schemas (the harness has no output schema) and byte caps (16 KB in, 32 KB out). Bad arguments reach the model as `invalid_input`; a result outside `output` as `invalid_output`, checked inside the journaled step for `asyncTool`, so it is never recorded.                                                                                                                             |
+| [lib/harness/Agent.js](./lib/harness/Agent.js)                 | `defineHarnessAgent`: a service (`ask`) or a session object built with `defineService`/`defineObject` (traced, validated, contracts published). Session handlers: `ask` (exclusive), and shared `status` (running turn, pending requests, plan), `steer`, `interrupt`, `answer` (only resolves a request still pending), `history` (also from an external store); exclusive `reset`. Agents start from `HARNESS_AGENT_DEFAULTS`: code mode off, 30 steps. |
+| [lib/harness/Person.js](./lib/harness/Person.js)               | `approvals({notify, timeout})` (the agent's `onHumanApproval`: an awakeable with a timeout, default a day; a timeout is a "no"), `questionTool` (free-form or choice questions to a person), `askPerson`. Requests are recorded in the session's state and optionally sent to a `notify` handler.                                                                                                                                                         |
+| [lib/harness/Permissions.js](./lib/harness/Permissions.js)     | `permissions(rules, {fallback})`: OpenCode-style rules (`tool` glob, optional `field` + `pattern`, `allow`/`deny`/`ask`), **last match wins**, as the agent's `beforeTool`.                                                                                                                                                                                                                                                                               |
+| [lib/harness/Plan.js](./lib/harness/Plan.js)                   | `planTool`: the model's todo list, kept in the session's state (shown by `status`) and reported as progress.                                                                                                                                                                                                                                                                                                                                              |
+| [lib/harness/Skills.js](./lib/harness/Skills.js)               | `textSkills({names, readText})` over any store laid out as `<name>/SKILL.md` (only the named skills, paths confined to the skill; an S3 client's `getObject` is a reader as it is), `folderSkills(dir)`. Scripts can be read, not run.                                                                                                                                                                                                                    |
+| [lib/harness/SkillTool.js](./lib/harness/SkillTool.js)         | `skillTool({skill, readText, agent})`: a skill as a typed tool. Its `assets/input.schema.json` and `output.schema.json` become the tool's schemas, and a sub-agent (the harness's `agentTool`) does the work with the skill as its instructions, outside the parent's context. Without an input schema it takes `{task}`.                                                                                                                                 |
+| [lib/harness/Handler.js](./lib/harness/Handler.js)             | `genHandler(function* (input) {…})`: an sdk-gen generator handler as the async handler `withValidation` and the definers take. A raw generator handler is refused with a pointer here (it would answer with an iterator).                                                                                                                                                                                                                                 |
+| [lib/harness/Connect.js](./lib/harness/Connect.js)             | `mcpToolSet(servers)` (several remote MCP servers, per-server `headers`, `allow`; tools visible unless `deferred`), `serviceTools({adminUrl, allow})` (handlers marked `withValidation(…, {tool: 'name'})`, found through the Admin API; their arguments are `{input}`, plus `key` for objects), `instructionsFrom(load)` (one journaled read per run).                                                                                                   |
+| [lib/harness/Conversations.js](./lib/harness/Conversations.js) | `externalConversation(kv)`: the harness's `Conversation` with its chunks in any key-value store instead of object state. `progressTo(pubsub)`: progress events to a pubsub topic per session.                                                                                                                                                                                                                                                             |
+| [lib/harness/Model.js](./lib/harness/Model.js)                 | `harnessModel(env, {model})`: `aiModel` over `createModel` (Bifrost), traced with this package's tracer. `harnessModelOptions(env, {model, limit})` adds the model's `contextWindow` and `maxOutputTokens` (the harness cannot read them and assumes 200,000 tokens) from `{context, output}` or `MODEL_CONTEXT_WINDOW` / `MODEL_OUTPUT_TOKENS`; `modelLimits`, `readModelLimits`.                                                                        |
+
+#### A generic agent: `defineAgentRunner`
+
+One building block whose agents are **data** (an `AgentSpec`), as a cron object's jobs are, instead of code. The spec names a
+model, context, skills, typed skill tools, MCP servers with their claims, Restate services, a plan and questions, permissions
+and **guardrails**; the runner decides what each name means and what may be named at all. A name the runner does not have is
+a 400 that lists every problem, before anything connects: an agent gets exactly what its spec says, or does not run.
+
+```js
+import { defineAgentRunner } from '@empyria/restate/harness'
+
+export const Agents = defineAgentRunner({
+	name: 'Agents', // memory: 'session' (default) or 'none'
+	llm: readLlmEnv(),
+	models: {
+		'qwen-3.8-27b': { id: 'vllm/qwen-3.8-27b', limit: { context: 131072, output: 16384 } },
+	},
+	readText: (key) => s3.getObject(key), // skills: skills/<name>/SKILL.md, assets/*.schema.json
+	readContext: (name) => s3.getObject(`context/${name}/AGENTS.md`),
+	mcp: { s3: { url: S3_MCP, claimsHeader: 'x-claims', claims: ClaimsSchema } },
+	adminUrl, // for services and guards
+	services: ['Weather/*'], // what a spec may call
+	guards: ['Compliance/*'], // which guard services a spec may name
+	patterns: { iban: /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,7}\b/g }, // each runner brings its own
+	guardDefaults: { onError: 'reject', onReject: 'retry' },
+})
+// curl :8080/Agents/<session>/configure --json '{"model":"qwen-3.8-27b","skills":["greeting"],"guardrails":[…]}'
+// curl :8080/Agents/<session>/ask --json '{"prompt":"…"}'      ·  spec · status · steer · interrupt · answer · history · reset
+```
+
+Guardrails are data too: built-in rules (`deny`, `allow`, `ask`, `redact` with a named pattern, `maxChars`) at four points
+(`input`, `tool`, `toolResult`, `answer`), and **guard services**, ordinary handlers marked `withValidation(…, {guard: true})`
+that the runner calls as durable child calls. Design, decisions and every step: [docs/agent-guardrails.md](./docs/agent-guardrails.md).
+
+| Module                                                   | Purpose                                                                                                                                                                                                           |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [lib/harness/Runner.js](./lib/harness/Runner.js)         | `defineAgentRunner`: a session object (`configure`, `spec`, `ask` and the session handlers) or a stateless service (`ask({spec, prompt})`).                                                                       |
+| [lib/harness/AgentSpec.js](./lib/harness/AgentSpec.js)   | `AgentSpecSchema`, `specProblems` (everything wrong, against the runner), `agentOptionsFor` (a spec as harness options, connecting MCP servers and discovering services as journaled steps), `permissionEntries`. |
+| [lib/harness/Guardrails.js](./lib/harness/Guardrails.js) | `guardrailHooks` (one chain per point), `guardrailProblems`, `verifyGuards` (the guard mark, through the Admin API), `GuardInput` / `GuardDecision` (a guard's contract), `checkPatterns`, `GUARD_DEFAULTS`.      |
+
+What it does not do: no shell, no files, no sandbox (Tier 3), so skills with scripts and tools that are binaries still need an
+execution environment. `bun run test:live` runs every helper against a real Restate server with scripted models and a minimal
+MCP server ([test/harness/harness.live.js](./test/harness/harness.live.js)).
+
 ### Recurring jobs
 
 `cronJob` (a virtual object, registered as `CronJob`) runs a target handler on a cron schedule: each run sends the target,
@@ -326,6 +457,7 @@ bun run format:fix   # apply formatting
 bun run lint         # lint (oxlint)
 bun run lint:fix     # lint and fix
 bun run test         # run tests with coverage
+bun run test:live    # the harness helpers against a real Restate server (binds ports)
 ```
 
 ## License

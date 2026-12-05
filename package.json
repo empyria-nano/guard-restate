@@ -1,6 +1,6 @@
 {
 	"name": "@empyria/restate",
-	"version": "0.4.47",
+	"version": "0.5.0",
 	"description": "Restate.dev helpers for the Empyria nanoservice framework",
 	"license": "MIT",
 	"author": "Imre Fazekas <imre.fazekas@icloud.com>",
@@ -13,6 +13,7 @@
 	"exports": {
 		".": "./index.js",
 		"./agent": "./agent.js",
+		"./harness": "./harness.js",
 		"./testing": "./testing.js",
 		"./lib/*": "./lib/*.js",
 		"./package.json": "./package.json"
@@ -23,39 +24,46 @@
 		"lint": "bun oxlint",
 		"lint:fix": "bun oxlint --fix",
 		"test": "bun test --coverage",
+		"test:live": "bun test ./test/harness/harness.live.js",
 		"test:watch": "bun test --watch"
 	},
 	"dependencies": {
-		"@empyria/classification": "0.1.16",
-		"@empyria/common": "0.3.20",
+		"@empyria/classification": "0.1.20",
+		"@empyria/common": "0.3.21",
 		"@opentelemetry/api": "1.10.0",
-		"@opentelemetry/context-async-hooks": "3.1.1",
-		"@opentelemetry/core": "3.1.1",
-		"@opentelemetry/exporter-metrics-otlp-http": "0.301.2",
-		"@opentelemetry/exporter-trace-otlp-http": "0.301.2",
-		"@opentelemetry/resources": "3.1.1",
-		"@opentelemetry/sdk-metrics": "3.1.1",
-		"@opentelemetry/sdk-trace": "3.1.1",
+		"@opentelemetry/context-async-hooks": "3.1.2",
+		"@opentelemetry/core": "3.1.2",
+		"@opentelemetry/exporter-metrics-otlp-http": "0.302.0",
+		"@opentelemetry/exporter-trace-otlp-http": "0.302.0",
+		"@opentelemetry/resources": "3.1.2",
+		"@opentelemetry/sdk-metrics": "3.1.2",
+		"@opentelemetry/sdk-trace": "3.1.2",
 		"@restatedev/pubsub": "0.3.2",
 		"@restatedev/pubsub-client": "0.3.2",
-		"@restatedev/restate-sdk": "1.18.4",
-		"@restatedev/restate-sdk-clients": "1.18.4",
-		"@restatedev/restate-sdk-core": "1.18.4",
-		"@restatedev/restate-sdk-opentelemetry": "1.18.4",
+		"@restatedev/restate-sdk": "1.19.0",
+		"@restatedev/restate-sdk-clients": "1.19.0",
+		"@restatedev/restate-sdk-core": "1.19.0",
+		"@restatedev/restate-sdk-opentelemetry": "1.19.0",
 		"croner": "11.0.1"
 	},
 	"devDependencies": {
-		"@ai-sdk/openai-compatible": "3.0.98",
+		"@ai-sdk/openai-compatible": "3.0.100",
 		"@ai-sdk/provider": "4.0.40",
+		"@restatedev/harness": "0.4.0",
+		"@restatedev/restate-sdk-gen": "1.19.0",
 		"@restatedev/restate-server": "1.8.1",
-		"ai": "7.0.187",
+		"ai": "7.1.1",
 		"oxfmt": "0.81.0",
-		"oxlint": "1.96.0"
+		"oxlint": "1.96.0",
+		"zod": "4.6.7"
 	},
 	"peerDependencies": {
 		"@ai-sdk/openai-compatible": "^3.0.60",
 		"@ai-sdk/provider": "^4.0.20",
-		"ai": "^7.0.123"
+		"@restatedev/harness": "^0.4.0",
+		"@restatedev/restate-sdk-gen": "^1.18.4",
+		"ai": "^7.0.123",
+		"zod": "^4.6.5"
 	},
 	"peerDependenciesMeta": {
 		"@ai-sdk/openai-compatible": {
@@ -65,6 +73,15 @@
 			"optional": true
 		},
 		"ai": {
+			"optional": true
+		},
+		"@restatedev/harness": {
+			"optional": true
+		},
+		"@restatedev/restate-sdk-gen": {
+			"optional": true
+		},
+		"zod": {
 			"optional": true
 		}
 	},
