@@ -225,6 +225,35 @@ const Assistant = defineHarnessAgent({
 	},
 })
 
+// 1b. A question with notices: the host is told when it is asked and when it ends, answered or timed out.
+const notices = []
+const PersonNotices = defineService({
+	name: 'PersonNotices',
+	handlers: {
+		asked: async (_ctx, request) => void notices.push({ event: 'asked', ...request }),
+		settled: async (_ctx, request) => void notices.push({ event: 'settled', ...request }),
+	},
+})
+const askingModel = scripted((messages) => {
+	const results = turnResults(messages)
+	if (results.length === 0) return call('ask', { question: 'Go on?' })
+	return final(JSON.stringify(results[0].result))
+})
+const Asking = defineHarnessAgent({
+	name: 'Asking',
+	memory: 'session',
+	agent: (input) => ({
+		model: askingModel.model,
+		tools: {
+			ask: questionTool({
+				timeout: input.prompt === 'short' ? 300 : 60_000,
+				notify: { service: 'PersonNotices', handler: 'asked' },
+				settled: { service: 'PersonNotices', handler: 'settled' },
+			}),
+		},
+	}),
+})
+
 // 2. Permissions: an `ask` rule, answered "no"; a `deny` rule.
 const guardedModel = scripted((messages) => {
 	const results = turnResults(messages)
@@ -532,6 +561,11 @@ const runnerModel = journaledModel(
 		const first = messages[0].content
 		if (first.startsWith('R2')) return done('a promise, again')
 		const results = turnResults(messages)
+		// R3: one MCP call through servers the runner's function gave this run, then its result as the answer.
+		if (first.startsWith('R3')) {
+			if (results.length === 0) return go(call('demo_echo', { text: 'per run' }))
+			return done(JSON.stringify(results[0].result))
+		}
 		switch (results.length) {
 			case 0:
 				return go(call('demo_echo', { text: 'forbidden plan' }))
@@ -579,6 +613,25 @@ const defineRunners = () => [
 		},
 	}),
 	defineAgentRunner({ name: 'AgentsOnce', memory: 'none', ...runnerConfig, adminUrl }),
+	// A host whose MCP headers depend on the run: the servers come from a function of the spec, journaled per turn.
+	defineAgentRunner({
+		name: 'AgentsPerRun',
+		memory: 'none',
+		...runnerConfig,
+		adminUrl,
+		inactivityTimeout: { days: 31 },
+		mcp: async (spec) => {
+			if (spec.host?.run === 'refused')
+				throw new restate.TerminalError('no MCP servers for this run', { errorCode: 403 })
+			return {
+				demo: {
+					url: mcpUrl,
+					headers: { 'x-claims': JSON.stringify({ run: spec.host?.run }) },
+					allow: ['echo'],
+				},
+			}
+		},
+	}),
 ]
 const agentSpec = {
 	name: 'advisor',
@@ -669,6 +722,8 @@ beforeAll(async () => {
 		Specialist,
 		GenCounter,
 		Compliance,
+		PersonNotices,
+		Asking,
 		...defineRunners(),
 		definePubsub('AgentProgress'),
 	]
@@ -699,6 +754,33 @@ afterAll(async () => {
 // ---------------------------------------------------------------- the tests
 
 describe('defineHarnessAgent on a live Restate', () => {
+	test('a person is told when a request opens and when it ends: answered, or timed out', async () => {
+		const { invocationId } = await post('Asking/q1/ask/send', { prompt: 'long' })
+		const asked = await waitFor(async () =>
+			notices.find((n) => n.event === 'asked' && n.key === 'q1'),
+		)
+		expect(asked).toMatchObject({ kind: 'question', question: 'Go on?', invocationId })
+		expect(await post('Asking/q1/answer', { id: asked.id, answer: 'yes' })).toEqual({
+			delivered: true,
+		})
+		await attach(invocationId)
+		expect(notices.find((n) => n.event === 'settled' && n.key === 'q1')).toEqual({
+			event: 'settled',
+			id: asked.id,
+			kind: 'question',
+			outcome: 'answered',
+			invocationId,
+			key: 'q1',
+		})
+
+		const short = await post('Asking/q2/ask', { prompt: 'short' })
+		expect(short.status).toBe('completed')
+		expect(notices.find((n) => n.event === 'settled' && n.key === 'q2')).toMatchObject({
+			kind: 'question',
+			outcome: 'timeout',
+		})
+	}, 60_000)
+
 	test('a session turn: plan, question, MCP with headers, a schema tool, a structured answer, memory', async () => {
 		const { invocationId } = await post('Assistant/s1/ask/send', {
 			prompt: 'Where is my order?',
@@ -950,5 +1032,25 @@ describe('defineHarnessAgent on a live Restate', () => {
 				prompt: 'R2 go',
 			}),
 		).rejects.toThrow('rejected the answer: No promises')
+	}, 60_000)
+
+	test('an mcp function: the servers and headers of each run come from the host, a refusal ends the turn', async () => {
+		const headersBefore = mcpSeen.headers.length
+		const result = await post('AgentsPerRun/ask', {
+			spec: { mcp: ['demo'], host: { run: 'r-42' } },
+			prompt: 'R3 go',
+		})
+		expect(result.status).toBe('completed')
+		expect(JSON.parse(result.output)).toEqual({
+			status: 'success',
+			output: { content: [{ type: 'text', text: 'echo: per run' }] },
+		})
+		expect(mcpSeen.headers.slice(headersBefore)).toContain('{"run":"r-42"}')
+		await expect(
+			post('AgentsPerRun/ask', {
+				spec: { mcp: ['demo'], host: { run: 'refused' } },
+				prompt: 'R3 go',
+			}),
+		).rejects.toThrow('no MCP servers for this run')
 	}, 60_000)
 })

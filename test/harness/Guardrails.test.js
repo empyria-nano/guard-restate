@@ -254,6 +254,19 @@ describe('patterns, permissions and specs', () => {
 		expect(rest).toEqual([])
 	})
 
+	test('an mcp function of the runner decides servers and claims itself', () => {
+		const perRun = { ...runner, mcp: async () => ({}) }
+		expect(
+			specProblems({ mcp: ['anything'], mcpClaims: { anything: { role: 'r' } } }, perRun),
+		).toEqual([])
+		// mcpClaims must still name a server the spec uses.
+		expect(specProblems({ mcpClaims: { other: {} } }, perRun)).toEqual([
+			"mcpClaims name 'other', which is not in mcp",
+		])
+		// host is data for the runner's functions, any object.
+		expect(createValidator(AgentSpecSchema)({ host: { card: 'c1', owner: 'p' } })).toBeTruthy()
+	})
+
 	test('a runner without a catalogue runs its env model only', () => {
 		expect(specProblems({ model: 'x' }, { ...runner, models: undefined })).toEqual([
 			'This runner has one model; the spec may not name one',
@@ -292,5 +305,24 @@ describe('defineAgentRunner', () => {
 		expect(() => defineAgentRunner({ name: 'x', llm, patterns: { p: /a/ } })).toThrow('g flag')
 		expect(() => defineAgentRunner({ name: 'x', llm, guards: 'Compliance/*' })).toThrow('globs')
 		expect(() => defineAgentRunner({ name: 'x', llm, memory: 'forever' })).toThrow('memory')
+		expect(() => defineAgentRunner({ name: 'x', llm, mcp: 'servers' })).toThrow('mcp must be')
+	})
+
+	test('timing options reach the Restate definition', () => {
+		const session = defineAgentRunner({
+			name: 'Waits',
+			llm,
+			mcp: async () => ({}),
+			inactivityTimeout: { days: 31 },
+			abortTimeout: { minutes: 1 },
+			journalRetention: { hours: 1 },
+		})
+		expect(session.options).toMatchObject({
+			inactivityTimeout: { days: 31 },
+			abortTimeout: { minutes: 1 },
+			journalRetention: { hours: 1 },
+		})
+		const once = defineAgentRunner({ name: 'Once', llm, memory: 'none' })
+		expect(once.options.inactivityTimeout).toBeUndefined()
 	})
 })

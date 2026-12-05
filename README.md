@@ -185,6 +185,7 @@ export const Agents = defineAgentRunner({
 	guards: ['Compliance/*'], // which guard services a spec may name
 	patterns: { iban: /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,7}\b/g }, // each runner brings its own
 	guardDefaults: { onError: 'reject', onReject: 'retry' },
+	inactivityTimeout: { days: 31 }, // a turn waiting for a person keeps its flow-control slot
 })
 // curl :8080/Agents/<session>/configure --json '{"model":"qwen-3.8-27b","skills":["greeting"],"guardrails":[…]}'
 // curl :8080/Agents/<session>/ask --json '{"prompt":"…"}'      ·  spec · status · steer · interrupt · answer · history · reset
@@ -193,6 +194,17 @@ export const Agents = defineAgentRunner({
 Guardrails are data too: built-in rules (`deny`, `allow`, `ask`, `redact` with a named pattern, `maxChars`) at four points
 (`input`, `tool`, `toolResult`, `answer`), and **guard services**, ordinary handlers marked `withValidation(…, {guard: true})`
 that the runner calls as durable child calls. Design, decisions and every step: [docs/agent-guardrails.md](./docs/agent-guardrails.md).
+
+**Who is asked, and when it ends.** `person: {notify, settled, timeout}` on the runner: `notify` is told when a question or an
+approval opens (with the awakeable id the answer resolves), `settled` when it ends, `answered` or `timeout`, so a board can move
+its card back whoever answered.
+
+**MCP headers per run.** When a server's headers depend on the run (a signed token, claims the host builds), `mcp` is a
+function of the spec instead of a registry: `mcp: async (spec) => ({s3: {url, headers}})`. It is called once per turn as a
+journaled step, only for a spec that names servers, must answer every one of them and throws a `TerminalError` for one it
+refuses. What the host knows about the run goes in the spec's `host` (any object), which only the runner's own functions see,
+never the model or a guard. **Waiting turns:** `inactivityTimeout` (and `abortTimeout`, `journalRetention`) go to the Restate
+definition, as on `defineHarnessAgent`: Restate's flow control counts a turn only until it suspends.
 
 | Module                                                   | Purpose                                                                                                                                                                                                           |
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

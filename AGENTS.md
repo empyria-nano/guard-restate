@@ -59,6 +59,9 @@ peer dependencies (and devDependencies for the tests), like the AI SDK for `lib/
   a discovered handler's arguments are `{input}` (plus `key` for objects); an external conversation store gets keys under
   `<service>/<key>/` only and `history` reads it back; a typed skill's sub-agent runs only for valid input and gets the skill as
   instructions; `maxOutputTokens` from `modelLimits` reaches the model request; a `genHandler` object keeps sdk-gen `state()`.
+- **`person.settled`** is sent (one-way) after a request ends, answered or timed out, never on cancel or interrupt: a board
+  moves its card back from "Needs input" there whoever answered, and decides what an unanswered request means (fluamus ends
+  the run, as for its OpenCode runs). Sent only on those two outcomes, not from the `finally`.
 - `ask` clears `running` and the pending requests in a `finally`, so a stopped or failed turn leaves none behind. `answer`
   resolves only a request that is pending and of the right kind; the harness's own approval signal has neither check nor timeout.
 - `withValidation(..., {tool})` publishes handler metadata `restate.dev/agent`, which is how the harness's discovery finds tools.
@@ -99,6 +102,12 @@ Design and decisions: [docs/agent-guardrails.md](./docs/agent-guardrails.md). Ke
   then run in order, for an allowed call only. A spec's `permissions` are turned into such entries (`permissionEntries`).
 - **The spec is part of the recorded input or state**, so rules decide the same on replay; only a deployment changes a rule.
 - `createModel` replaces `llm` (another provider; the live test's scripted model).
+- **`mcp` as a function of the spec** is for hosts whose headers depend on the run. It runs inside `agentOptionsFor` as one
+  journaled `run` per turn (so its headers, a token included, are in the journal, as OpenCode's run config is), only when the
+  spec names servers; it must answer every named server, and `specProblems` leaves `mcp`/`mcpClaims` checks to it. `host` in
+  the spec is for the runner's functions only: never put it in instructions, tool context or guard input.
+- `inactivityTimeout`, `abortTimeout` and `journalRetention` pass through `defineAgentRunner` and `defineHarnessAgent` to the
+  definition's options. A runner whose waiting turns must keep a flow-control slot sets `inactivityTimeout` past its longest wait.
 
 ## Keep this package generic
 
