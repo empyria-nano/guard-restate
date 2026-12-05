@@ -1,6 +1,6 @@
 {
 	"name": "@empyria/restate",
-	"version": "0.5.0",
+	"version": "0.5.1",
 	"description": "Restate.dev helpers for the Empyria nanoservice framework",
 	"license": "MIT",
 	"author": "Imre Fazekas <imre.fazekas@icloud.com>",
@@ -8,6 +8,15 @@
 		"type": "git",
 		"url": "git+https://github.com/empyria-nano/guard-restate.git"
 	},
+	"files": [
+		"index.js",
+		"agent.js",
+		"harness.js",
+		"testing.js",
+		"lib/",
+		"docs/",
+		"AGENTS.md"
+	],
 	"type": "module",
 	"main": "./index.js",
 	"exports": {
