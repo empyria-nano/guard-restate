@@ -254,6 +254,31 @@ const Asking = defineHarnessAgent({
 	}),
 })
 
+// 1c. `sameKey`: a per-session object (keyed like the session) is told, at the session's own key.
+const inbox = []
+const PersonInbox = defineObject({
+	name: 'PersonInbox',
+	handlers: {
+		asked: async (ctx, request) => void inbox.push({ event: 'asked', at: ctx.key, ...request }),
+		settled: async (ctx, request) =>
+			void inbox.push({ event: 'settled', at: ctx.key, ...request }),
+	},
+})
+const AskingInbox = defineHarnessAgent({
+	name: 'AskingInbox',
+	memory: 'session',
+	agent: {
+		model: askingModel.model,
+		tools: {
+			ask: questionTool({
+				timeout: 300,
+				notify: { service: 'PersonInbox', handler: 'asked', sameKey: true },
+				settled: { service: 'PersonInbox', handler: 'settled', sameKey: true },
+			}),
+		},
+	},
+})
+
 // 2. Permissions: an `ask` rule, answered "no"; a `deny` rule.
 const guardedModel = scripted((messages) => {
 	const results = turnResults(messages)
@@ -731,6 +756,8 @@ beforeAll(async () => {
 		Compliance,
 		PersonNotices,
 		Asking,
+		PersonInbox,
+		AskingInbox,
 		...defineRunners(),
 		definePubsub('AgentProgress'),
 	]
@@ -784,6 +811,20 @@ describe('defineHarnessAgent on a live Restate', () => {
 		expect(short.status).toBe('completed')
 		expect(notices.find((n) => n.event === 'settled' && n.key === 'q2')).toMatchObject({
 			kind: 'question',
+			outcome: 'timeout',
+		})
+	}, 60_000)
+
+	test('sameKey: notices reach a per-session object at the session key', async () => {
+		const done = await post('AskingInbox/box7/ask', { prompt: 'short' })
+		expect(done.status).toBe('completed')
+		expect(inbox.find((n) => n.event === 'asked')).toMatchObject({
+			at: 'box7',
+			key: 'box7',
+			kind: 'question',
+		})
+		expect(inbox.find((n) => n.event === 'settled')).toMatchObject({
+			at: 'box7',
 			outcome: 'timeout',
 		})
 	}, 60_000)

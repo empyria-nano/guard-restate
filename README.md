@@ -197,7 +197,8 @@ that the runner calls as durable child calls. Design, decisions and every step: 
 
 **Who is asked, and when it ends.** `person: {notify, settled, timeout}` on the runner: `notify` is told when a question or an
 approval opens (with the awakeable id the answer resolves), `settled` when it ends, `answered` or `timeout`, so a board can move
-its card back whoever answered.
+its card back whoever answered. Each target is `{service, handler, key?, sameKey?}`: `key` for a fixed virtual object,
+`sameKey: true` for one keyed like the session (a per-session object that tracks what that session waits for).
 
 **Approve always, code mode, sub-agents.** `approveAlways: true` on a spec lets a person approve a tool for the rest of the
 session: the approval request says `always: true`, and an answer `{id, approved: true, always: true}` approves every later call
