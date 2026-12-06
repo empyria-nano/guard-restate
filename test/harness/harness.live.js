@@ -566,6 +566,13 @@ const runnerModel = journaledModel(
 			if (results.length === 0) return go(call('demo_echo', { text: 'per run' }))
 			return done(JSON.stringify(results[0].result))
 		}
+		// R4: the same service twice; a person approves the first "always", so the second runs without asking.
+		if (first.startsWith('R4')) {
+			if (results.length < 2) return go(call('get_weather', { input: { city: 'Zurich' } }))
+			return done(JSON.stringify(results.map((r) => r.result)))
+		}
+		// R5: which tools the model is offered (code mode adds run_program).
+		if (first.startsWith('R5')) return done(JSON.stringify(request.tools.map((t) => t.name)))
 		switch (results.length) {
 			case 0:
 				return go(call('demo_echo', { text: 'forbidden plan' }))
@@ -972,6 +979,76 @@ describe('defineHarnessAgent on a live Restate', () => {
 		).rejects.toThrow('Not a registered guard')
 		expect(await post('AgentsBySpec/a0/spec')).toBeNull()
 	}, 30_000)
+
+	test('an agent runner: approve always lets a person approve a tool for the rest of the session', async () => {
+		const spec = {
+			services: ['Weather/get'],
+			permissions: [{ tool: '*', effect: 'ask' }],
+			approveAlways: true,
+		}
+		expect(await post('AgentsBySpec/a4/configure', spec)).toEqual({ configured: true })
+		const { invocationId } = await post('AgentsBySpec/a4/ask/send', { prompt: 'R4 weather' })
+		const status = await waitFor(async () => {
+			const current = await post('AgentsBySpec/a4/status')
+			return current.requests.length > 0 ? current : undefined
+		})
+		// The request offers it; the answer takes it.
+		expect(status.requests[0]).toMatchObject({
+			kind: 'approval',
+			tool: 'get_weather',
+			always: true,
+		})
+		expect(status.approvedAlways).toEqual([])
+		await post('AgentsBySpec/a4/answer', {
+			id: status.requests[0].id,
+			approved: true,
+			always: true,
+		})
+		// The second call ran without a request (it would wait for a person otherwise).
+		const result = await attach(invocationId)
+		expect(result.status).toBe('completed')
+		expect(JSON.parse(result.output)).toEqual([
+			{ status: 'success', output: { celsius: 4 } },
+			{ status: 'success', output: { celsius: 4 } },
+		])
+		expect((await post('AgentsBySpec/a4/status')).approvedAlways).toEqual(['get_weather'])
+		// reset forgets it with the rest of the session.
+		await post('AgentsBySpec/a4/reset')
+		expect((await post('AgentsBySpec/a4/status')).approvedAlways).toEqual([])
+	}, 60_000)
+
+	test('an agent runner: without approveAlways, "always" in an answer approves only that call', async () => {
+		const spec = { services: ['Weather/get'], permissions: [{ tool: '*', effect: 'ask' }] }
+		expect(await post('AgentsBySpec/a4b/configure', spec)).toEqual({ configured: true })
+		const { invocationId } = await post('AgentsBySpec/a4b/ask/send', { prompt: 'R4 weather' })
+		for (let round = 0; round < 2; round++) {
+			const status = await waitFor(async () => {
+				const current = await post('AgentsBySpec/a4b/status')
+				return current.requests.length > 0 ? current : undefined
+			})
+			expect(status.requests[0].always).toBeUndefined()
+			await post('AgentsBySpec/a4b/answer', {
+				id: status.requests[0].id,
+				approved: true,
+				always: true,
+			})
+		}
+		expect((await attach(invocationId)).status).toBe('completed')
+		expect((await post('AgentsBySpec/a4b/status')).approvedAlways).toEqual([])
+	}, 60_000)
+
+	test('an agent runner: code mode offers run_program only when the spec asks for it', async () => {
+		const tools = async (key, spec) => {
+			await post(`AgentsBySpec/${key}/configure`, spec)
+			return JSON.parse(
+				(await post(`AgentsBySpec/${key}/ask`, { prompt: 'R5 tools' })).output,
+			)
+		}
+		expect(await tools('a5', { services: ['Weather/get'], codeMode: true })).toContain(
+			'run_program',
+		)
+		expect(await tools('a5b', { services: ['Weather/get'] })).not.toContain('run_program')
+	}, 60_000)
 
 	test('an agent runner: every guardrail point, claims, services, skills and a guard service', async () => {
 		expect(await post('AgentsBySpec/a1/configure', agentSpec)).toEqual({ configured: true })
