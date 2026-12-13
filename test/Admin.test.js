@@ -22,6 +22,7 @@ import {
 	waitForInvocation,
 	pollInvocation,
 	getInvocationOutput,
+	IngressError,
 	sendMessage,
 	sendMessageAsync,
 	sendMessageWithDiscovery,
@@ -646,6 +647,63 @@ describe('sendMessage / sendMessageAsync', () => {
 		await expect(
 			sendMessage({ restateURL: 'http://ingress', name: 'Svc', message: 'do', payload: {} }),
 		).rejects.toThrow()
+	})
+
+	test('a refusal carries the status and the handler’s message', async () => {
+		globalThis.fetch = mock(async () => ({
+			ok: false,
+			status: 409,
+			statusText: 'Conflict',
+			text: async () => JSON.stringify({ message: 'A card with the id x already exists.' }),
+		}))
+		const error = await sendMessage({
+			restateURL: 'http://ingress',
+			name: 'Svc',
+			message: 'do',
+			payload: {},
+		}).catch((e) => e)
+		expect(error).toBeInstanceOf(IngressError)
+		expect(error.status).toBe(409)
+		expect(error.reason).toBe('A card with the id x already exists.')
+		expect(error.message).toBe(
+			"Failed to send 'Svc/do': 409 A card with the id x already exists.",
+		)
+	})
+
+	test('a refusal without a JSON body keeps the status text', async () => {
+		globalThis.fetch = mock(async () => ({
+			ok: false,
+			status: 502,
+			statusText: 'Bad Gateway',
+			text: async () => '<html>',
+		}))
+		const error = await sendMessageAsync({
+			restateURL: 'http://ingress',
+			name: 'Svc',
+			message: 'do',
+			payload: {},
+		}).catch((e) => e)
+		expect(error.status).toBe(502)
+		expect(error.reason).toBe('Bad Gateway')
+	})
+
+	test('the caller’s headers are sent, but never replace JSON or the idempotency key', async () => {
+		const seen = []
+		globalThis.fetch = mock(async (url, init) => {
+			seen.push(init.headers)
+			return { ok: true, text: async () => '' }
+		})
+		await sendMessage({
+			restateURL: 'http://ingress',
+			name: 'Svc',
+			message: 'do',
+			payload: {},
+			idempotencyKey: 'k',
+			headers: { 'x-caller': 'me', 'Content-Type': 'text/plain', 'idempotency-key': 'other' },
+		})
+		expect(seen[0]['x-caller']).toBe('me')
+		expect(seen[0]['Content-Type']).toBe('application/json')
+		expect(seen[0]['idempotency-key']).toBe('k')
 	})
 
 	test('sendMessageAsync returns the submission on Accepted', async () => {
