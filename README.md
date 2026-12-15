@@ -53,6 +53,7 @@ import { checkServiceHandler } from '@empyria/restate/lib/Admin.js'
 | [lib/Endpoint.js](./lib/Endpoint.js)     | `serveEndpoint` — serves services/workflows over HTTP/2 without registering itself or deleting its deployment on exit (for a supervisor that registers the address).                                                                                                                                            |
 | [lib/Security.js](./lib/Security.js)     | Who may call a service: `resolveIdentityKeys` (Restate request identity keys from options or the environment, with a required switch; used by `serveEndpoint`/`setupRestate`) and `withPrivate` (`private: true` on a definition, used by the definers). See [Protecting an endpoint](#protecting-an-endpoint). |
 | [lib/Health.js](./lib/Health.js)         | The health server of `serveEndpoint`/`setupRestate` (HTTP/1.1, a port of its own): `/health/liveness`, `/health/readiness`, `/health`, and the service's own `healthCheck` run in the background. See [Health](#health).                                                                                        |
+| [lib/Admission.js](./lib/Admission.js)   | `/health/admission`: whether a copy takes new calls, from its machine's CPU and memory (cgroup v2, else `/proc`) against configurable levels. See [Admission](#admission).                                                                                                                                      |
 | [lib/Telemetry.js](./lib/Telemetry.js)   | Optional OpenTelemetry tracing, off unless the environment configures it: `withTracing` (used by the definers), `startTelemetry` (used by `serveEndpoint`/`setupRestate`), and `setSpanAttributes`/`addSpanEvent` for library code. See [Tracing](#tracing).                                                    |
 
 ## Agents: `@empyria/restate/agent`
@@ -308,11 +309,12 @@ speaks HTTP/2 only, which Nomad's checks and most load balancers' cannot): `heal
 endpoint's port + 1. A port that was asked for must be free or the start fails; a derived one that is taken is logged and
 the endpoint serves without health.
 
-| Path                | 200 when                                                                                  | For                             |
-| ------------------- | ----------------------------------------------------------------------------------------- | ------------------------------- |
-| `/health/liveness`  | the process answers                                                                       | restarting a process that hangs |
-| `/health/readiness` | started, not stopping, registered (`setupRestate`), and `healthCheck` does not say `fail` | taking a copy out of rotation   |
-| `/health`           | as readiness                                                                              | people, simple probes           |
+| Path                | 200 when                                                                                    | For                             |
+| ------------------- | ------------------------------------------------------------------------------------------- | ------------------------------- |
+| `/health/liveness`  | the process answers                                                                         | restarting a process that hangs |
+| `/health/readiness` | started, not stopping, registered (`setupRestate`), and `healthCheck` does not say `fail`   | taking a copy out of rotation   |
+| `/health`           | as readiness                                                                                | people, simple probes           |
+| `/health/admission` | ready, **and** the machine is under the CPU and memory levels (see [Admission](#admission)) | a load balancer: new calls only |
 
 Otherwise 503. The status code is the answer; the body is a small JSON for people:
 `{ "status": "ok" | "unavailable", "reason"?, "check"?: { "status", "checks"?, "output"? } }` (and the deployment and services
@@ -348,6 +350,39 @@ serveEndpoint({
 `setupRestate`'s `healthCheckFn(req, res, state)` still takes over the whole health port when given (and `healthCheck` is
 not used then). Before this, its liveness was 503 until the deployment registered; it is now 200 whenever the process
 answers.
+
+#### Admission
+
+`/health/admission` tells a load balancer whether this copy should take **new** calls now. It answers 200 only while the
+endpoint is ready (as `/health/readiness`) and the machine it runs on is under both levels; otherwise 503. A balancer that
+checks it sends calls only to copies that answer 200; when none does it refuses the call, and Restate retries the invocation
+later. Calls already running are never touched. A supervisor that judges deployments (Nomad) keeps asking readiness, so a
+busy machine never rolls a deployment back, and liveness is untouched, so nothing restarts.
+
+- **Measured:** the CPU and memory of the container the process runs in, from its cgroup v2 (`/sys/fs/cgroup`); on a host
+  without one, the machine's, from `/proc`. Memory is the working set (`memory.current` less `inactive_file`, as the kubelet
+  counts it) against `memory.max`, or the machine's memory without a limit. CPU is the time used between two samples against
+  the CPU quota (`cpu.max`), or `availableParallelism()` without one. Every copy on a machine sees the same numbers: a busy
+  machine stops taking calls for all of them.
+- **Levels:** `ADMISSION_MAX_CPU_PERCENT` and `ADMISSION_MAX_MEMORY_PERCENT` (default 80; 0 switches one off). Over either the
+  copy is busy; it opens again only once every level is `ADMISSION_RESUME_MARGIN_PERCENT` (default 10) below its maximum, so
+  it does not flap. Sampled every `ADMISSION_INTERVAL_MS` (2000) in the background; a probe reads the last decision. The
+  option `admission: {maxCpuPercent, maxMemoryPercent, resumeMarginPercent, intervalMs}` of `serveEndpoint`/`setupRestate`
+  goes over the environment; `admission: false`, or both levels 0, makes the endpoint answer as readiness. A level that is
+  not a whole percentage starts nothing.
+- **A load that cannot be read** (no cgroup v2 and no `/proc`, as on macOS) admits every call, logged once: admission protects
+  the machine, nothing depends on it.
+- The body: `{ "status": "open" | "busy" | "unavailable", "reason"?, "load": { "cpuPercent", "memoryPercent" } | null,
+  "levels": {...} }`. Every change is logged and is a span `admission.change`; with metrics on, the gauge `admission.open`
+  (1 open, 0 busy).
+- The server's `health.admission` is the monitor (`state()`), next to `health.monitor`.
+
+```haproxy
+backend my-service
+  option httpchk GET /health/admission
+  http-check expect status 200
+  server copy-1 10.0.0.1:9080 check port 9081 inter 2s fall 1 rise 2
+```
 
 ### Protecting an endpoint
 
