@@ -53,7 +53,6 @@ import { checkServiceHandler } from '@empyria/restate/lib/Admin.js'
 | [lib/Endpoint.js](./lib/Endpoint.js)     | `serveEndpoint` — serves services/workflows over HTTP/2 without registering itself or deleting its deployment on exit (for a supervisor that registers the address).                                                                                                                                            |
 | [lib/Security.js](./lib/Security.js)     | Who may call a service: `resolveIdentityKeys` (Restate request identity keys from options or the environment, with a required switch; used by `serveEndpoint`/`setupRestate`) and `withPrivate` (`private: true` on a definition, used by the definers). See [Protecting an endpoint](#protecting-an-endpoint). |
 | [lib/Health.js](./lib/Health.js)         | The health server of `serveEndpoint`/`setupRestate` (HTTP/1.1, a port of its own): `/health/liveness`, `/health/readiness`, `/health`, and the service's own `healthCheck` run in the background. See [Health](#health).                                                                                        |
-| [lib/Load.js](./lib/Load.js)             | `/health/load`: the machine's CPU and memory (cgroup v2, else `/proc`), sampled in the background, for a load balancer to judge. See [Load](#load).                                                                                                                                                             |
 | [lib/Telemetry.js](./lib/Telemetry.js)   | Optional OpenTelemetry tracing, off unless the environment configures it: `withTracing` (used by the definers), `startTelemetry` (used by `serveEndpoint`/`setupRestate`), and `setSpanAttributes`/`addSpanEvent` for library code. See [Tracing](#tracing).                                                    |
 
 ## Agents: `@empyria/restate/agent`
@@ -314,7 +313,6 @@ the endpoint serves without health.
 | `/health/liveness`  | the process answers                                                                       | restarting a process that hangs |
 | `/health/readiness` | started, not stopping, registered (`setupRestate`), and `healthCheck` does not say `fail` | taking a copy out of rotation   |
 | `/health`           | as readiness                                                                              | people, simple probes           |
-| `/health/load`      | as readiness; the body is the machine's CPU and memory (see [Load](#load))                | a load balancer's own levels    |
 
 Otherwise 503. The status code is the answer; the body is a small JSON for people:
 `{ "status": "ok" | "unavailable", "reason"?, "check"?: { "status", "checks"?, "output"? } }` (and the deployment and services
@@ -350,41 +348,6 @@ serveEndpoint({
 `setupRestate`'s `healthCheckFn(req, res, state)` still takes over the whole health port when given (and `healthCheck` is
 not used then). Before this, its liveness was 503 until the deployment registered; it is now 200 whenever the process
 answers.
-
-#### Load
-
-`/health/load` reports the load of the machine this copy runs on, for a load balancer to judge. Its status code is readiness
-(200 ready, 503 not, as `/health/readiness`); its body is one line of text:
-
-```
-cpu=043 mem=009
-```
-
-Whole percentages, rounded down, always three digits; `---` for a value that is unknown (CPU in the first two seconds, or a
-host where nothing can be read, such as macOS). **The library decides nothing and knows no levels:** whether a copy takes new
-calls is the balancer's, so the levels live in one place for every service and change without a new build. A busy machine
-changes no status code here, so readiness, liveness and Nomad's view of a deployment are untouched.
-
-- **Measured:** the CPU and memory of the container the process runs in, from its cgroup v2 (`/sys/fs/cgroup`); on a host
-  without one, the machine's, from `/proc`. Memory is the working set (`memory.current` less `inactive_file`, as the kubelet
-  counts it) against `memory.max`, or the machine's memory without a limit. CPU is the time used between two samples against
-  the CPU quota (`cpu.max`), or `availableParallelism()` without one. Every copy on a machine reports the same numbers.
-- **Sampled** every `loadIntervalMs` (option of `serveEndpoint`/`setupRestate`, else `LOAD_INTERVAL_MS`, default 2000) in the
-  background; a probe reads the last sample. An interval that is not a positive whole number starts nothing.
-- With metrics on, the gauges `load.cpu.percent` and `load.memory.percent`. The server's `health.load` is the monitor
-  (`state()`: `{cpuPercent, memoryPercent, source}`), next to `health.monitor`.
-
-A balancer that sends new calls only to copies that are ready and under 80 % of both (HAProxy 2.2+: every `expect` must hold):
-
-```haproxy
-backend my-service
-  option httpchk GET /health/load
-  http-check expect status 200
-  http-check expect rstring "^cpu=0[0-7][0-9] mem=0[0-7][0-9]"
-  server copy-1 10.0.0.1:9080 check port 9081 inter 2s fall 1 rise 3
-```
-
-When no copy passes, HAProxy answers 503 and Restate retries the invocation later; calls already running are not touched.
 
 ### Protecting an endpoint
 

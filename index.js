@@ -15,4 +15,3 @@ export * from './lib/Telemetry.js'
 export * from './lib/Security.js'
 
 export * from './lib/Health.js'
-export * from './lib/Load.js'
