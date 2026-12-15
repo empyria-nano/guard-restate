@@ -281,11 +281,11 @@ their own (`healthPort`, `HEALTH_PORT`, else port + 1). Keep these rules when to
 - Readiness changes are reported by `reportHealthChange` (log line and span `health.change`); never put the check's output
   text on the span.
 - `defaultHealthCheck` and `healthCheckFn` stay for callers that use them.
-- **Admission (`lib/Admission.js`, `/health/admission`) is for the load balancer only.** It is readiness **and** the machine
-  under its CPU and memory levels. Never fold the load into readiness or liveness: Nomad judges a deployment by readiness
-  (a busy machine would roll it back) and restarts on liveness. Sampled in the background like `healthCheck`; an unreadable
-  load admits (fail open, logged once); a busy copy opens again only below the resume margin. Levels are resolved before
-  anything starts, so a wrong one fails the start. Checked in a container with a memory limit and a CPU quota (cgroup v2).
+- **Load (`lib/Load.js`, `/health/load`) reports, it never decides.** Status code = readiness, body = `cpu=NNN mem=NNN`
+  (three digits, rounded down, `---` unknown): a fixed format load balancers match with a pattern, so never change it
+  without a major version. No levels in this library: whether a copy takes new calls is the balancer's (one place for
+  every service). Never fold the load into readiness or liveness: Nomad judges a deployment by readiness and restarts on
+  liveness. Sampled in the background like `healthCheck`. Checked in a container with a memory limit and a CPU quota.
 
 ## Protection (`lib/Security.js`)
 
