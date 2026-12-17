@@ -117,6 +117,24 @@ finished turn's journal). `retention` overrides field by field; `false` drops th
 with `withValidation` (a runner's `configure`) is wrapped as an exclusive handler to carry them (`withRetention`); one wrapped
 already (`spec`) passes its own options. Restate 1.8.1 accepts `journalRetention: 0` at registration (the live test registers it).
 
+## Sandbox (`Sandbox.js`, `SandboxTools.js`)
+
+After the reference's `sandbox/` and `docs/sandboxes.md`. Keep these true:
+
+- **The ref is the only provider data in Restate** (`SANDBOX_KEY` in the session object's state, `{provider, …}`); clients and
+  credentials never go there. Every lifecycle call and every client method is its own `run` with that run's `AbortSignal`.
+- **Acquisition is inline in the first tool, not a spawned task** (an sdk-gen interrupt would cascade to it); waiters share a
+  `channel`, an interrupted or failed owner hands over to the next waiter, nothing is cached on failure.
+- **Release in the turn's `finally`**, after the agent's `close`, however the turn ends; a handle released once refuses to
+  acquire again. `reset` of the session object destroys the sandbox before clearing state; it runs after any turn (exclusive).
+- `run_command` has `maxAttempts: 1`; reads, listings and whole-file writes retry three times. Text results are clipped to
+  `MAX_SANDBOX_TEXT_BYTES` inside the step, so the journal never holds more (the journal rule of `Tools.js`).
+- Sandbox needs session memory: `defineHarnessAgent` and `defineAgentRunner` refuse it for `memory: 'none'`. A spec's grant
+  without a runner sandbox is a `specProblems` line.
+- `localFolderProvider` passes commands a minimal environment, never `process.env`: keep it that way.
+- Verified live: two sandbox tools in one batch provision once (their results come in finishing order), a later turn resumes,
+  `reset` destroys. Release on cancellation is not covered by a live test.
+
 ## Agent runner and guardrails (`Runner.js`, `AgentSpec.js`, `Guardrails.js`)
 
 Design and decisions: [docs/agent-guardrails.md](./docs/agent-guardrails.md). Keep these true:

@@ -25,6 +25,10 @@ export * from './lib/harness/Controller.js'
 
 export * from './lib/harness/Agent.js'
 
+export * from './lib/harness/Sandbox.js'
+
+export * from './lib/harness/SandboxTools.js'
+
 export * from './lib/harness/SkillTool.js'
 
 export * from './lib/harness/Handler.js'

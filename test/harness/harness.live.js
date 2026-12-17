@@ -21,6 +21,7 @@ import {
 	handlerTool,
 	instructionsFrom,
 	journaledModel,
+	localFolderProvider,
 	mcpToolSet,
 	modelLimits,
 	permissions,
@@ -767,7 +768,60 @@ const agentSpec = {
 	],
 }
 
+// 10. A sandbox: the session's persistent workspace, granted by a runner's spec, on the local-folder provider.
+const sandboxRoot = mkdtempSync(path.join(os.tmpdir(), 'harness-sandbox-'))
+const sandboxCalls = []
+const localSandbox = localFolderProvider({ root: sandboxRoot })
+const countedSandbox = {
+	...localSandbox,
+	...Object.fromEntries(
+		['provision', 'suspend', 'resume', 'destroy'].map((operation) => [
+			operation,
+			async (...args) => {
+				sandboxCalls.push(operation)
+				return localSandbox[operation](...args)
+			},
+		]),
+	),
+}
+const sandboxModel = scripted((messages) => {
+	const prompt = messages.filter((m) => m.role === 'user').at(-1).content
+	const results = turnResults(messages).map((m) => m.result)
+	const done = () => final(JSON.stringify(results))
+	if (prompt === 'W1') {
+		// Two sandbox tools in one batch: they share one acquisition.
+		if (results.length === 0)
+			return {
+				type: 'tool_calls',
+				calls: [
+					{ id: 'w1', name: 'write_file', input: { path: 'a.txt', content: 'hello' } },
+					{ id: 'w2', name: 'list_files', input: { path: '.' } },
+				],
+			}
+		if (results.length === 2)
+			return call('run_command', { command: 'cat a.txt; echo " $HOME"' })
+		return done()
+	}
+	if (prompt === 'R1' && results.length === 0) return call('read_file', { path: 'a.txt' })
+	if (prompt === 'X1' && results.length === 0)
+		return call('read_file', { path: '../../etc/hosts' })
+	return done()
+})
+const SandboxRunner = defineAgentRunner({
+	name: 'AgentsWithSandbox',
+	createModel: () => sandboxModel.model,
+	sandbox: countedSandbox,
+})
+
 // ---------------------------------------------------------------- the server around them
+
+const readFileSafe = (file) => {
+	try {
+		return readFileSync(file, 'utf8')
+	} catch {
+		return undefined
+	}
+}
 
 const freePort = () =>
 	new Promise((resolve) => {
@@ -840,6 +894,7 @@ beforeAll(async () => {
 		PersonInbox,
 		AskingInbox,
 		...defineRunners(),
+		SandboxRunner,
 		definePubsub('AgentProgress'),
 	]
 	endpoint = http2.createServer(
@@ -866,6 +921,7 @@ afterAll(async () => {
 	await new Promise((r) => setTimeout(r, 500))
 	if (baseDir) rmSync(baseDir, { recursive: true, force: true })
 	rmSync(skillDir, { recursive: true, force: true })
+	rmSync(sandboxRoot, { recursive: true, force: true })
 })
 
 // ---------------------------------------------------------------- the tests
@@ -1144,6 +1200,50 @@ describe('defineHarnessAgent on a live Restate', () => {
 			return page.messages.some((m) => m.content === 'T instead | saw: ')
 		})
 	}, 30_000)
+
+	test('a sandbox: acquired once by the first tools, suspended after each turn, resumed, destroyed by reset', async () => {
+		expect(
+			await post('AgentsWithSandbox/b1/configure', {
+				sandbox: { files: 'write', commands: true },
+			}),
+		).toEqual({ configured: true })
+		// A turn that uses no sandbox tool does not touch it.
+		await post('AgentsWithSandbox/b1/ask', { prompt: 'N1' })
+		expect(sandboxCalls).toEqual([])
+
+		const first = JSON.parse((await post('AgentsWithSandbox/b1/ask', { prompt: 'W1' })).output)
+		// The batch's two results come in the order they finished.
+		expect(first.slice(0, 2)).toContainEqual({
+			status: 'success',
+			output: 'Wrote 5 bytes to a.txt',
+		})
+		expect(
+			first.slice(0, 2).some((r) => r.status === 'success' && Array.isArray(r.output)),
+		).toBe(true)
+		const workspace = path.join(sandboxRoot, 'AgentsWithSandbox', 'b1')
+		expect(first[2]).toEqual({
+			status: 'success',
+			output: { exitCode: 0, stdout: `hello ${workspace}\n`, stderr: '' },
+		})
+		expect(sandboxCalls).toEqual(['provision', 'suspend'])
+
+		// The next turn finds the file: resumed, not provisioned.
+		const second = JSON.parse((await post('AgentsWithSandbox/b1/ask', { prompt: 'R1' })).output)
+		expect(second).toEqual([{ status: 'success', output: 'hello' }])
+		expect(sandboxCalls).toEqual(['provision', 'suspend', 'resume', 'suspend'])
+
+		// A path outside the workspace reaches the model as the call's error.
+		const escaped = JSON.parse(
+			(await post('AgentsWithSandbox/b1/ask', { prompt: 'X1' })).output,
+		)
+		expect(escaped[0]).toMatchObject({ status: 'error', code: 'sandbox_error' })
+		expect(escaped[0].message).toContain('leaves the sandbox')
+
+		// reset destroys it, after any turn.
+		await post('AgentsWithSandbox/b1/reset')
+		await waitFor(async () => sandboxCalls.includes('destroy'))
+		expect(readFileSafe(path.join(workspace, 'a.txt'))).toBeUndefined()
+	}, 60_000)
 
 	test('a long session keeps its conversation in an external store, and history reads it', async () => {
 		expect((await post('Remembering/r1/ask', { prompt: 'first' })).output).toBe('turn 1 saw 1')

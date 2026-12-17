@@ -264,14 +264,54 @@ refuses. What the host knows about the run goes in the spec's `host` (any object
 never the model or a guard. **Waiting turns:** `inactivityTimeout` (and `abortTimeout`, `journalRetention`) go to the Restate
 definition, as on `defineHarnessAgent`: Restate's flow control counts a turn only until it suspends.
 
-| Module                                                   | Purpose                                                                                                                                                                                                           |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [lib/harness/Runner.js](./lib/harness/Runner.js)         | `defineAgentRunner`: a session agent (`configure`, `spec` on the controller, besides the session handlers; the spec is handed to each turn as it starts) or a stateless service (`ask({spec, prompt})`).          |
-| [lib/harness/AgentSpec.js](./lib/harness/AgentSpec.js)   | `AgentSpecSchema`, `specProblems` (everything wrong, against the runner), `agentOptionsFor` (a spec as harness options, connecting MCP servers and discovering services as journaled steps), `permissionEntries`. |
-| [lib/harness/Guardrails.js](./lib/harness/Guardrails.js) | `guardrailHooks` (one chain per point), `guardrailProblems`, `verifyGuards` (the guard mark, through the Admin API), `GuardInput` / `GuardDecision` (a guard's contract), `checkPatterns`, `GUARD_DEFAULTS`.      |
+| Module                                                       | Purpose                                                                                                                                                                                                           |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [lib/harness/Sandbox.js](./lib/harness/Sandbox.js)           | `openTurnSandbox` (lazy, shared acquisition; `release` suspends), `destroySandbox`, `localFolderProvider`, `sandboxProviders`, `checkProvider`, `containedPath`.                                                  |
+| [lib/harness/SandboxTools.js](./lib/harness/SandboxTools.js) | `sandboxTools(turnSandbox, {files, commands})`: `list_files`, `read_file`, `write_file`, `run_command`, each one journaled step.                                                                                  |
+| [lib/harness/Runner.js](./lib/harness/Runner.js)             | `defineAgentRunner`: a session agent (`configure`, `spec` on the controller, besides the session handlers; the spec is handed to each turn as it starts) or a stateless service (`ask({spec, prompt})`).          |
+| [lib/harness/AgentSpec.js](./lib/harness/AgentSpec.js)       | `AgentSpecSchema`, `specProblems` (everything wrong, against the runner), `agentOptionsFor` (a spec as harness options, connecting MCP servers and discovering services as journaled steps), `permissionEntries`. |
+| [lib/harness/Guardrails.js](./lib/harness/Guardrails.js)     | `guardrailHooks` (one chain per point), `guardrailProblems`, `verifyGuards` (the guard mark, through the Admin API), `GuardInput` / `GuardDecision` (a guard's contract), `checkPatterns`, `GUARD_DEFAULTS`.      |
 
-What it does not do: no shell, no files, no sandbox (Tier 3), so skills with scripts and tools that are binaries still need an
-execution environment. `bun run test:live` runs every helper against a real Restate server with scripted models and a minimal
+#### A sandbox per session
+
+A session's **sandbox** is its tool execution environment and persistent workspace, after the reference's `sandbox/` and
+`docs/sandboxes.md`: files one turn writes are there for the next turns of the session. There is no sandbox service: the session
+object keeps the provider's ref in its state, and its turns run one at a time, so no lease is needed.
+
+```js
+import { defineAgentRunner, localFolderProvider } from '@empyria/restate/harness'
+
+export const Agents = defineAgentRunner({
+	name: 'Agents',
+	llm: readLlmEnv(),
+	sandbox: localFolderProvider({ root: '/var/lib/agents' }), // <root>/<agent>/<session key>
+})
+// curl :8080/Agents/<session>/configure --json '{"sandbox":{"files":"write","commands":true}}'
+```
+
+- **Lifecycle.** The first sandbox tool of a turn resumes the stored sandbox or provisions one (tools running alongside share
+  that one acquisition); the turn **always suspends** it when it ends, failures and cancellation included; `reset` destroys it
+  with its files (after any running turn). A turn that uses no sandbox tool does not touch it.
+- **Tools.** A spec grants them with `sandbox: {files: 'read' | 'write', commands: true}`: `list_files`, `read_file`,
+  `write_file` (64 KB), `run_command` (one foreground command, never retried: a transport error may come after it ran). Text
+  returned is cut at 12 KB with a note. A provider error or a path outside the workspace reaches the model as `sandbox_error`.
+  With `defineHarnessAgent`, pass `sandbox: provider` and build the tools from the turn's handle:
+  `agent: (input, { sandbox }) => ({ model, tools: sandboxTools(sandbox, { files: 'read' }) })`.
+- **Providers.** `{name, provision, suspend, resume, destroy, connect}`: each lifecycle call and each client method runs in its
+  own journaled `run` with that run's `AbortSignal`; `connect` is synchronous and builds a client around the ref; the ref
+  (`{provider: name, …}`, small JSON) is the only provider data Restate stores. Operations must be safe to retry.
+  `sandboxProviders({local, nomad}, 'local')` makes new sandboxes with the default and keeps every existing ref on the provider
+  that made it.
+- **`localFolderProvider` is not a security boundary.** Commands run as the service's user and can read what it can; they get a
+  minimal environment (`PATH`, `LANG`, `HOME` = the workspace, `TERM=dumb`), never the service's, so no API key or token is read
+  into the model's context or the journal. For development and trusted work.
+- **Adding a container provider** (Docker, Nomad: one container per turn over a volume per session): `provision` creates the
+  volume (named deterministically from agent and key, so a retry finds it) and returns `{provider, volume, container: null}`;
+  `resume` starts a container on the volume (reusing one the ref names only if it still runs) and returns the ref with it;
+  `suspend` stops it and returns the ref without it; `destroy` removes both; `connect` wraps the runtime's exec and file API,
+  keeping paths inside the workspace. Keep credentials out of the ref.
+
+What it does not do: running a skill's scripts by itself (a spec with `commands` can run them in the sandbox). `bun run test:live` runs every helper against a real Restate server with scripted models and a minimal
 MCP server ([test/harness/harness.live.js](./test/harness/harness.live.js)).
 
 ### Recurring jobs
