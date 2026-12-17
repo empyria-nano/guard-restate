@@ -157,6 +157,42 @@ describe('the controller', () => {
 		})
 	})
 
+	test('steering policy refuse: no turn is started by steering', async () => {
+		const ctx = controllerCtx()
+		const refuse = { ...config, steering: { whenIdle: 'refuse' } }
+		expect(await steer(ctx, refuse, 'hello')).toEqual({
+			delivered: false,
+			reason: 'no turn is running',
+		})
+		expect(ctx.sends).toEqual([])
+		expect(ctx.state[QUEUE_KEY] ?? []).toEqual([])
+		await route(ctx, refuse, ask('one'))
+		await interrupt(ctx, refuse, { reason: 'stop' })
+		expect(await steer(ctx, refuse, 'late')).toEqual({
+			delivered: false,
+			reason: 'the running turn is being interrupted',
+		})
+		expect(ctx.sends.length).toBe(1)
+	})
+
+	test('steering policy report: missed steering goes to whoever waits, no turn starts', async () => {
+		const ctx = controllerCtx()
+		const report = { ...config, steering: { missed: 'report' } }
+		await route(ctx, report, { ...ask('one'), replyTo: 'awk_1' })
+		const taken = await steer(ctx, report, 'taken')
+		const late = await steer(ctx, report, 'too late')
+		const end = { turnId: 'inv_1', status: 'completed', consumedSteering: [taken.id] }
+		await turnEnded(ctx, report, end)
+		expect(ctx.resolved).toEqual([
+			{
+				id: 'awk_1',
+				value: { ...end, missedSteering: [{ id: late.id, message: 'too late' }] },
+			},
+		])
+		expect(ctx.sends.length).toBe(1)
+		expect(ctx.state[TURN_KEY]).toBeUndefined()
+	})
+
 	test('steering an interrupted turn queues the message instead', async () => {
 		const ctx = controllerCtx()
 		await route(ctx, config, ask('one'))

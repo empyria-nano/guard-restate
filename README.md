@@ -170,6 +170,12 @@ is **killed** in the UI never reports: `reset` clears such a session. `turnInput
 input in the controller when the turn starts, not when it is queued; `defineAgentRunner` uses it to hand the turn the spec of
 that moment, so a spec configured during a turn applies from the next one.
 
+**`steering: {whenIdle, missed}`** (session memory, `defineHarnessAgent` and `defineAgentRunner`) is for hosts whose turns belong
+to a run of their own (a task run that waits on `ask` and holds a slot): a turn started by steering would escape that run.
+`whenIdle: 'refuse'` answers steering without a running turn `{delivered: false, reason}` and keeps nothing; `missed: 'report'`
+gives the steering a turn did not take to whoever waits for that turn (`ask` adds `missedSteering: [{id, message}]`) instead of
+starting a turn with it. Defaults `start` and `next-turn`, as above.
+
 **What changes for callers (0.6).** `ask`, `configure`, `answer`, `interrupt({reason})`, `status`, `history` and `reset` keep
 their URLs and their answers. Different: `steer` without a running turn starts one (it answered `delivered: false` and dropped
 the message before), and answers `id`; `status` adds `turn` and `queue`, and `running` is the turn's invocation (in

@@ -102,6 +102,8 @@ After the harness's reference architecture (`agent/turns.ts`, `session/service.t
 - **Steering is never lost**: each message gets an id, the signal value is `{message, data: {id}}`, the turn collects the ids
   from the `steering` progress events (`steeringTracker`) and reports them as `consumedSteering`; the others go to the front
   of the queue. Limits: `MAX_QUEUED` and `MAX_STEERING` (32), a 429 beyond.
+- **`steering` policy** (`whenIdle: 'refuse'`, `missed: 'report'`) is the opt-out for hosts that own their turns: then no turn is
+  ever started by steering, and missed steering reaches the waiting `ask` as `missedSteering`. Defaults stay the reference's.
 - **`turnInput` runs at start, not at enqueue**, in the controller; its value is the turn's recorded request. The runner
   passes the spec through it, so the spec stays part of the recorded input.
 - `defineHarnessAgent` returns the controller with the session object attached (`attachCompanions`, a non-enumerable
