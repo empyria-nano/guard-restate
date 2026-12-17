@@ -19,6 +19,8 @@ export * from './lib/harness/Connect.js'
 
 export * from './lib/harness/Conversations.js'
 
+export * from './lib/harness/Controller.js'
+
 export * from './lib/harness/Agent.js'
 
 export * from './lib/harness/SkillTool.js'

@@ -13,7 +13,7 @@ import {
 	tool,
 	withHeaders,
 } from '../../harness.js'
-import { handlerContract, withValidation } from '../../index.js'
+import { companionsOf, handlerContract, withCompanions, withValidation } from '../../index.js'
 
 const Input = { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] }
 
@@ -61,12 +61,27 @@ describe('defineHarnessAgent', () => {
 		expect(Object.keys(object.object).sort()).toEqual([
 			'answer',
 			'ask',
+			'enqueue',
 			'history',
 			'interrupt',
 			'reset',
 			'status',
 			'steer',
+			'submit',
+			'turnEnded',
 		])
+		// The turns run in a second, private object, served with the controller.
+		const [turns] = companionsOf(object)
+		expect(turns.name).toBe('A2Turns')
+		expect(turns.options.ingressPrivate).toBe(true)
+		expect(Object.keys(turns.object).sort()).toEqual([
+			'answer',
+			'history',
+			'reset',
+			'state',
+			'turn',
+		])
+		expect(withCompanions([object, service])).toEqual([object, turns, service])
 	})
 
 	test('refuses an invalid spec', () => {
