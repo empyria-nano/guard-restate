@@ -179,6 +179,21 @@ invocation id; the conversation, the requests, the plan and the approved tools l
 `externalConversation` keys start with `<name>Turns/<key>/`. Upgrading: let running turns end first, since `ask` changes from
 exclusive to shared and a session's conversation from before the upgrade stays in the old object (a new turn starts empty).
 
+**Retention per handler.** Finished invocations are kept only as long as they are useful, after the reference's
+`retention.ts` ([lib/harness/Retention.js](./lib/harness/Retention.js)): a turn's journal and idempotency key an hour
+(`EXECUTION_RETENTION`, also a stateless agent's `ask`), `ask`/`submit` ten minutes, `steer`/`interrupt` no journal and a key
+for ten minutes, coordination (`answer`, `reset`, `configure`, the private `enqueue`/`turnEnded`) no journal and a key for an
+hour, reads (`status`, `history`, `spec`) nothing. `journalRetention` on the agent sets the turn's journal as before; `retention`
+overrides any handler, by object and handler, and `false` leaves Restate's own defaults:
+
+```js
+defineAgentRunner({
+	name: 'Agents',
+	llm,
+	retention: { turns: { turn: { journalRetention: { days: 7 } } } },
+})
+```
+
 | Module                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                            |
 | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [lib/harness/Schema.js](./lib/harness/Schema.js)               | `schema(jsonSchema)`: our JSON Schema as the zod schema the harness asks for. The model is shown our schema unchanged (carried as zod metadata) and `@empyria/common`'s validator decides (a refinement), defaults included. `agentOutput`, `jsonChecker`.                                                                                                                         |

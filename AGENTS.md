@@ -108,6 +108,15 @@ After the harness's reference architecture (`agent/turns.ts`, `session/service.t
   symbol); `endpointOptions` expands them (`withCompanions`), so `serveEndpoint`/`setupRestate` serve both. Anything calling
   `restate.createEndpointHandler` itself must pass `withCompanions(services)` (the live test does).
 
+## Retention (`Retention.js`)
+
+Per-handler journal and idempotency retention, after the reference's `retention.ts`: `SESSION_RETENTION` (by object,
+`controller` and `turns`, then handler) and `SERVICE_RETENTION`. They are handler options, so they win over a definition's own
+`journalRetention`; that is why the agent's `journalRetention` is also put on the handler that runs the turn (it always meant a
+finished turn's journal). `retention` overrides field by field; `false` drops the defaults. A controller extra handler made
+with `withValidation` (a runner's `configure`) is wrapped as an exclusive handler to carry them (`withRetention`); one wrapped
+already (`spec`) passes its own options. Restate 1.8.1 accepts `journalRetention: 0` at registration (the live test registers it).
+
 ## Agent runner and guardrails (`Runner.js`, `AgentSpec.js`, `Guardrails.js`)
 
 Design and decisions: [docs/agent-guardrails.md](./docs/agent-guardrails.md). Keep these true:
