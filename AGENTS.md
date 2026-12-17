@@ -53,8 +53,9 @@ peer dependencies (and devDependencies for the tests), like the AI SDK for `lib/
   as metadata and validates in a refinement. `.meta()` must be the **last** call: a refinement returns a copy without the
   metadata. A transform is not an option: the harness converts an agent's `output` without `io: 'input'`. zod's metadata
   registry is shared by every zod copy in the process (the harness had its own 4.6.7 next to ours): keep it that way when bumping.
-- **Verified on a live 1.8.1 server** (`bun run test:live`): state an exclusive `ask` sets is visible to shared handlers during
-  the turn (`status`, `steer`, `interrupt` rely on it); a steering signal arrives as a user message; an interrupt ends the run
+- **Verified on a live 1.8.1 server** (`bun run test:live`): state an exclusive handler sets is visible to shared handlers
+  during the turn (`status` relies on it); steering taken mid-run reaches the model as a runtime note (JSON with the message),
+  one requeued as a turn as a plain user message; an interrupt ends the run
   `interrupted` with its reason; MCP and discovered tools come `deferred` from the harness, our wrappers make them visible;
   a discovered handler's arguments are `{input}` (plus `key` for objects); an external conversation store gets keys under
   `<service>/<key>/` only and `history` reads it back; a typed skill's sub-agent runs only for valid input and gets the skill as
@@ -62,7 +63,7 @@ peer dependencies (and devDependencies for the tests), like the AI SDK for `lib/
 - **`person.settled`** is sent (one-way) after a request ends, answered or timed out, never on cancel or interrupt: a board
   moves its card back from "Needs input" there whoever answered, and decides what an unanswered request means (fluamus ends
   the run, as for its OpenCode runs). Sent only on those two outcomes, not from the `finally`.
-- `ask` clears `running` and the pending requests in a `finally`, so a stopped or failed turn leaves none behind. `answer`
+- The session object's `turn` clears the pending requests in a `finally`, so a stopped or failed turn leaves none behind. `answer`
   resolves only a request that is pending and of the right kind; the harness's own approval signal has neither check nor timeout.
 - `withValidation(..., {tool})` publishes handler metadata `restate.dev/agent`, which is how the harness's discovery finds tools.
 - **Defaults.** `HARNESS_AGENT_DEFAULTS` (code mode off, `maxSteps: 30`) goes under every agent's own options, `skillTool`'s
@@ -85,6 +86,54 @@ peer dependencies (and devDependencies for the tests), like the AI SDK for `lib/
   `beforeTool`/`afterTool` into the call's error result (`guardrail_failed`; the original result is dropped, so a failing
   redaction fails closed). Only `AgentTerminalError` (and plain errors, which Restate retries) end the run: that is why
   `onError`/`onReject: 'fail'` throw `AgentTerminalError`.
+
+## Session agents: controller and turns (`Agent.js`, `Controller.js`)
+
+After the harness's reference architecture (`agent/turns.ts`, `session/service.ts`). Keep these true:
+
+- **Two objects per session.** The controller (`name`) decides; the session object (`<name>Turns`, private) runs turns and
+  holds the conversation, the requests, the plan and the approved tools (so `Person.js` and `Plan.js` write where the turn
+  runs). The controller forwards `answer`, `history` and part of `status` to the session object's shared handlers.
+- **The controller's exclusive handlers are short**: they start (one-way send), queue, signal, never wait. `ask` is shared and
+  waits on an awakeable that `turnEnded` resolves; it gets there through the private exclusive `enqueue`.
+- **Every exit of a turn reports** `turnEnded` (one-way), including a terminal failure while setting up and cancellation
+  (reported `interrupted`, then rethrown). A retryable error is rethrown without a report, so Restate retries the turn.
+  `turnEnded` for a turn that is not the running one is ignored (a reset session, a late duplicate).
+- **Steering is never lost**: each message gets an id, the signal value is `{message, data: {id}}`, the turn collects the ids
+  from the `steering` progress events (`steeringTracker`) and reports them as `consumedSteering`; the others go to the front
+  of the queue. Limits: `MAX_QUEUED` and `MAX_STEERING` (32), a 429 beyond.
+- **`turnInput` runs at start, not at enqueue**, in the controller; its value is the turn's recorded request. The runner
+  passes the spec through it, so the spec stays part of the recorded input.
+- `defineHarnessAgent` returns the controller with the session object attached (`attachCompanions`, a non-enumerable
+  symbol); `endpointOptions` expands them (`withCompanions`), so `serveEndpoint`/`setupRestate` serve both. Anything calling
+  `restate.createEndpointHandler` itself must pass `withCompanions(services)` (the live test does).
+
+## Retention (`Retention.js`)
+
+Per-handler journal and idempotency retention, after the reference's `retention.ts`: `SESSION_RETENTION` (by object,
+`controller` and `turns`, then handler) and `SERVICE_RETENTION`. They are handler options, so they win over a definition's own
+`journalRetention`; that is why the agent's `journalRetention` is also put on the handler that runs the turn (it always meant a
+finished turn's journal). `retention` overrides field by field; `false` drops the defaults. A controller extra handler made
+with `withValidation` (a runner's `configure`) is wrapped as an exclusive handler to carry them (`withRetention`); one wrapped
+already (`spec`) passes its own options. Restate 1.8.1 accepts `journalRetention: 0` at registration (the live test registers it).
+
+## Sandbox (`Sandbox.js`, `SandboxTools.js`)
+
+After the reference's `sandbox/` and `docs/sandboxes.md`. Keep these true:
+
+- **The ref is the only provider data in Restate** (`SANDBOX_KEY` in the session object's state, `{provider, …}`); clients and
+  credentials never go there. Every lifecycle call and every client method is its own `run` with that run's `AbortSignal`.
+- **Acquisition is inline in the first tool, not a spawned task** (an sdk-gen interrupt would cascade to it); waiters share a
+  `channel`, an interrupted or failed owner hands over to the next waiter, nothing is cached on failure.
+- **Release in the turn's `finally`**, after the agent's `close`, however the turn ends; a handle released once refuses to
+  acquire again. `reset` of the session object destroys the sandbox before clearing state; it runs after any turn (exclusive).
+- `run_command` has `maxAttempts: 1`; reads, listings and whole-file writes retry three times. Text results are clipped to
+  `MAX_SANDBOX_TEXT_BYTES` inside the step, so the journal never holds more (the journal rule of `Tools.js`).
+- Sandbox needs session memory: `defineHarnessAgent` and `defineAgentRunner` refuse it for `memory: 'none'`. A spec's grant
+  without a runner sandbox is a `specProblems` line.
+- `localFolderProvider` passes commands a minimal environment, never `process.env`: keep it that way.
+- Verified live: two sandbox tools in one batch provision once (their results come in finishing order), a later turn resumes,
+  `reset` destroys. Release on cancellation is not covered by a live test.
 
 ## Agent runner and guardrails (`Runner.js`, `AgentSpec.js`, `Guardrails.js`)
 

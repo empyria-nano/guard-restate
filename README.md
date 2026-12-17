@@ -117,7 +117,7 @@ const runTests = asyncTool({
 
 export const Helper = defineHarnessAgent({
 	name: 'Helper',
-	memory: 'session', // a virtual object per session
+	memory: 'session', // per session: a controller object (Helper) and the object that runs its turns (HelperTurns)
 	output: defineSchema({ summary: string() }), // the structured answer, checked
 	*agent(input) {
 		// a generator may yield* operations first
@@ -143,23 +143,72 @@ export const Helper = defineHarnessAgent({
 		}
 	},
 })
-// curl :8080/Helper/<session>/ask --json '{"prompt":"…"}'   ·   status · steer · interrupt · answer · history · reset
+// curl :8080/Helper/<session>/ask --json '{"prompt":"…"}'   ·   submit · status · steer · interrupt · answer · history · reset
 ```
 
-| Module                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [lib/harness/Schema.js](./lib/harness/Schema.js)               | `schema(jsonSchema)`: our JSON Schema as the zod schema the harness asks for. The model is shown our schema unchanged (carried as zod metadata) and `@empyria/common`'s validator decides (a refinement), defaults included. `agentOutput`, `jsonChecker`.                                                                                                                                                                                                                                |
-| [lib/harness/Tools.js](./lib/harness/Tools.js)                 | `asyncTool`, `tool`, `handlerTool` with `input` **and `output`** schemas (the harness has no output schema) and byte caps (16 KB in, 32 KB out). Bad arguments reach the model as `invalid_input`; a result outside `output` as `invalid_output`, checked inside the journaled step for `asyncTool`, so it is never recorded.                                                                                                                                                             |
-| [lib/harness/Agent.js](./lib/harness/Agent.js)                 | `defineHarnessAgent`: a service (`ask`) or a session object built with `defineService`/`defineObject` (traced, validated, contracts published). Session handlers: `ask` (exclusive), and shared `status` (running turn, pending requests, plan, tools approved for the session), `steer`, `interrupt`, `answer` (only resolves a request still pending), `history` (also from an external store); exclusive `reset`. Agents start from `HARNESS_AGENT_DEFAULTS`: code mode off, 30 steps. |
-| [lib/harness/Person.js](./lib/harness/Person.js)               | `approvals({notify, timeout, always})` (the agent's `onHumanApproval`: an awakeable with a timeout, default a day; a timeout is a "no"; with `always`, a person may approve a tool for the rest of the session), `questionTool` (free-form or choice questions to a person), `askPerson`. Requests are recorded in the session's state and optionally sent to a `notify` handler.                                                                                                         |
-| [lib/harness/Permissions.js](./lib/harness/Permissions.js)     | `permissions(rules, {fallback})`: OpenCode-style rules (`tool` glob, optional `field` + `pattern`, `allow`/`deny`/`ask`), **last match wins**, as the agent's `beforeTool`.                                                                                                                                                                                                                                                                                                               |
-| [lib/harness/Plan.js](./lib/harness/Plan.js)                   | `planTool`: the model's todo list, kept in the session's state (shown by `status`) and reported as progress.                                                                                                                                                                                                                                                                                                                                                                              |
-| [lib/harness/Skills.js](./lib/harness/Skills.js)               | `textSkills({names, readText})` over any store laid out as `<name>/SKILL.md` (only the named skills, paths confined to the skill; an S3 client's `getObject` is a reader as it is), `folderSkills(dir)`. Scripts can be read, not run.                                                                                                                                                                                                                                                    |
-| [lib/harness/SkillTool.js](./lib/harness/SkillTool.js)         | `skillTool({skill, readText, agent})`: a skill as a typed tool. Its `assets/input.schema.json` and `output.schema.json` become the tool's schemas, and a sub-agent (the harness's `agentTool`) does the work with the skill as its instructions, outside the parent's context. Without an input schema it takes `{task}`.                                                                                                                                                                 |
-| [lib/harness/Handler.js](./lib/harness/Handler.js)             | `genHandler(function* (input) {…})`: an sdk-gen generator handler as the async handler `withValidation` and the definers take. A raw generator handler is refused with a pointer here (it would answer with an iterator).                                                                                                                                                                                                                                                                 |
-| [lib/harness/Connect.js](./lib/harness/Connect.js)             | `mcpToolSet(servers)` (several remote MCP servers, per-server `headers`, `allow`; tools visible unless `deferred`), `serviceTools({adminUrl, allow})` (handlers marked `withValidation(…, {tool: 'name'})`, found through the Admin API; their arguments are `{input}`, plus `key` for objects), `instructionsFrom(load)` (one journaled read per run).                                                                                                                                   |
-| [lib/harness/Conversations.js](./lib/harness/Conversations.js) | `externalConversation(kv)`: the harness's `Conversation` with its chunks in any key-value store instead of object state. `progressTo(pubsub)`: progress events to a pubsub topic per session.                                                                                                                                                                                                                                                                                             |
-| [lib/harness/Model.js](./lib/harness/Model.js)                 | `harnessModel(env, {model})`: `aiModel` over `createModel` (Bifrost), traced with this package's tracer. `harnessModelOptions(env, {model, limit})` adds the model's `contextWindow` and `maxOutputTokens` (the harness cannot read them and assumes 200,000 tokens) from `{context, output}` or `MODEL_CONTEXT_WINDOW` / `MODEL_OUTPUT_TOKENS`; `modelLimits`, `readModelLimits`.                                                                                                        |
+#### Sessions: a controller and its turns
+
+A session agent is two virtual objects keyed by the session id, as in the reference architecture of `@restatedev/harness`:
+the **controller** (`name`, what callers use) decides when a turn starts and never runs one itself; the **session object**
+(`sessionName`, default `<name>Turns`, private) runs one turn at a time over the conversation and reports its end back to the
+controller. `defineHarnessAgent` returns the controller with the session object attached: `serveEndpoint` and `setupRestate`
+serve both, and a caller that builds its own endpoint passes `withCompanions(services)` to `restate.createEndpointHandler`.
+
+| Controller handler              | What it does                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ask({prompt})` (shared)        | Starts the turn, or queues it behind the running one, and **waits** for its end: `{status, output, reason?, steps, usage}` as before; a turn that failed (a terminal error, setting up included) fails `ask` with its error.                                                                                                                      |
+| `submit({prompt})`              | The same without waiting: `{decision: 'start', turnId}` or `{decision: 'queue', position}`. At most 32 wait (429 beyond).                                                                                                                                                                                                                         |
+| `steer({message})`              | Into the running turn: `{delivered: true, id}`. The turn reports which ids it took; one that arrived too late (the turn was ending) opens the **next** turn instead of being lost. Without a running turn (or while it is being interrupted) the message is routed like `submit`: `{delivered: false, reason, decision, …}`. At most 32 per turn. |
+| `interrupt({reason, message?})` | The running turn ends `interrupted` with a summary; `message` is queued as the next turn (steering the interrupted turn did not take goes ahead of it). Without a running turn, `message` starts one.                                                                                                                                             |
+| `status` (shared)               | `running` (the turn's invocation id or null), `turn` (`{turnId, message, startedAt, interrupting, steering}`: steering still pending), `queue`, `requests`, `plan`, `approvedAlways`.                                                                                                                                                             |
+| `answer`, `history` (shared)    | As before; they read the session object.                                                                                                                                                                                                                                                                                                          |
+| `reset`                         | Interrupts the running turn, fails whoever waits, forgets the queue and the controller's state (a runner's spec too), then has the session object forget the conversation, after the interrupted turn ended.                                                                                                                                      |
+
+Every way a turn ends is reported: completed, stopped, interrupted, failed (a terminal error while setting up or running) and
+cancelled (reported as `interrupted`, then the invocation fails). A retryable error is left to Restate's retries, so a turn that
+is **killed** in the UI never reports: `reset` clears such a session. `turnInput(ctx, input)` (session memory) makes the turn's
+input in the controller when the turn starts, not when it is queued; `defineAgentRunner` uses it to hand the turn the spec of
+that moment, so a spec configured during a turn applies from the next one.
+
+**What changes for callers (0.6).** `ask`, `configure`, `answer`, `interrupt({reason})`, `status`, `history` and `reset` keep
+their URLs and their answers. Different: `steer` without a running turn starts one (it answered `delivered: false` and dropped
+the message before), and answers `id`; `status` adds `turn` and `queue`, and `running` is the turn's invocation (in
+`<name>Turns`), not the `ask`'s; a busy `ask` is queued by the controller (visible in `status`) instead of waiting in Restate's
+inbox; `reset` stops a running turn instead of waiting for it; questions and approvals (`notify`, `settled`) carry the turn's
+invocation id; the conversation, the requests, the plan and the approved tools live in `<name>Turns`, and
+`externalConversation` keys start with `<name>Turns/<key>/`. Upgrading: let running turns end first, since `ask` changes from
+exclusive to shared and a session's conversation from before the upgrade stays in the old object (a new turn starts empty).
+
+**Retention per handler.** Finished invocations are kept only as long as they are useful, after the reference's
+`retention.ts` ([lib/harness/Retention.js](./lib/harness/Retention.js)): a turn's journal and idempotency key an hour
+(`EXECUTION_RETENTION`, also a stateless agent's `ask`), `ask`/`submit` ten minutes, `steer`/`interrupt` no journal and a key
+for ten minutes, coordination (`answer`, `reset`, `configure`, the private `enqueue`/`turnEnded`) no journal and a key for an
+hour, reads (`status`, `history`, `spec`) nothing. `journalRetention` on the agent sets the turn's journal as before; `retention`
+overrides any handler, by object and handler, and `false` leaves Restate's own defaults:
+
+```js
+defineAgentRunner({
+	name: 'Agents',
+	llm,
+	retention: { turns: { turn: { journalRetention: { days: 7 } } } },
+})
+```
+
+| Module                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [lib/harness/Schema.js](./lib/harness/Schema.js)               | `schema(jsonSchema)`: our JSON Schema as the zod schema the harness asks for. The model is shown our schema unchanged (carried as zod metadata) and `@empyria/common`'s validator decides (a refinement), defaults included. `agentOutput`, `jsonChecker`.                                                                                                                         |
+| [lib/harness/Tools.js](./lib/harness/Tools.js)                 | `asyncTool`, `tool`, `handlerTool` with `input` **and `output`** schemas (the harness has no output schema) and byte caps (16 KB in, 32 KB out). Bad arguments reach the model as `invalid_input`; a result outside `output` as `invalid_output`, checked inside the journaled step for `asyncTool`, so it is never recorded.                                                      |
+| [lib/harness/Agent.js](./lib/harness/Agent.js)                 | `defineHarnessAgent`: a service (`ask`) or, per session, a controller and the object that runs its turns, built with `defineService`/`defineObject` (traced, validated, contracts published); see above. Agents start from `HARNESS_AGENT_DEFAULTS`: code mode off, 30 steps.                                                                                                      |
+| [lib/harness/Controller.js](./lib/harness/Controller.js)       | The controller's decisions (`route`, `steer`, `interrupt`, `turnEnded`, `stopAll`, `activity`) over its state, and `steeringTracker` (the steering ids a run took, from its progress events). `MAX_QUEUED`, `MAX_STEERING`.                                                                                                                                                        |
+| [lib/harness/Person.js](./lib/harness/Person.js)               | `approvals({notify, timeout, always})` (the agent's `onHumanApproval`: an awakeable with a timeout, default a day; a timeout is a "no"; with `always`, a person may approve a tool for the rest of the session), `questionTool` (free-form or choice questions to a person), `askPerson`. Requests are recorded in the session's state and optionally sent to a `notify` handler.  |
+| [lib/harness/Permissions.js](./lib/harness/Permissions.js)     | `permissions(rules, {fallback})`: OpenCode-style rules (`tool` glob, optional `field` + `pattern`, `allow`/`deny`/`ask`), **last match wins**, as the agent's `beforeTool`.                                                                                                                                                                                                        |
+| [lib/harness/Plan.js](./lib/harness/Plan.js)                   | `planTool`: the model's todo list, kept in the session's state (shown by `status`) and reported as progress.                                                                                                                                                                                                                                                                       |
+| [lib/harness/Skills.js](./lib/harness/Skills.js)               | `textSkills({names, readText})` over any store laid out as `<name>/SKILL.md` (only the named skills, paths confined to the skill; an S3 client's `getObject` is a reader as it is), `folderSkills(dir)`. Scripts can be read, not run.                                                                                                                                             |
+| [lib/harness/SkillTool.js](./lib/harness/SkillTool.js)         | `skillTool({skill, readText, agent})`: a skill as a typed tool. Its `assets/input.schema.json` and `output.schema.json` become the tool's schemas, and a sub-agent (the harness's `agentTool`) does the work with the skill as its instructions, outside the parent's context. Without an input schema it takes `{task}`.                                                          |
+| [lib/harness/Handler.js](./lib/harness/Handler.js)             | `genHandler(function* (input) {…})`: an sdk-gen generator handler as the async handler `withValidation` and the definers take. A raw generator handler is refused with a pointer here (it would answer with an iterator).                                                                                                                                                          |
+| [lib/harness/Connect.js](./lib/harness/Connect.js)             | `mcpToolSet(servers)` (several remote MCP servers, per-server `headers`, `allow`; tools visible unless `deferred`), `serviceTools({adminUrl, allow})` (handlers marked `withValidation(…, {tool: 'name'})`, found through the Admin API; their arguments are `{input}`, plus `key` for objects), `instructionsFrom(load)` (one journaled read per run).                            |
+| [lib/harness/Conversations.js](./lib/harness/Conversations.js) | `externalConversation(kv)`: the harness's `Conversation` with its chunks in any key-value store instead of object state. `progressTo(pubsub)`: progress events to a pubsub topic per session.                                                                                                                                                                                      |
+| [lib/harness/Model.js](./lib/harness/Model.js)                 | `harnessModel(env, {model})`: `aiModel` over `createModel` (Bifrost), traced with this package's tracer. `harnessModelOptions(env, {model, limit})` adds the model's `contextWindow` and `maxOutputTokens` (the harness cannot read them and assumes 200,000 tokens) from `{context, output}` or `MODEL_CONTEXT_WINDOW` / `MODEL_OUTPUT_TOKENS`; `modelLimits`, `readModelLimits`. |
 
 #### A generic agent: `defineAgentRunner`
 
@@ -215,14 +264,54 @@ refuses. What the host knows about the run goes in the spec's `host` (any object
 never the model or a guard. **Waiting turns:** `inactivityTimeout` (and `abortTimeout`, `journalRetention`) go to the Restate
 definition, as on `defineHarnessAgent`: Restate's flow control counts a turn only until it suspends.
 
-| Module                                                   | Purpose                                                                                                                                                                                                           |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [lib/harness/Runner.js](./lib/harness/Runner.js)         | `defineAgentRunner`: a session object (`configure`, `spec`, `ask` and the session handlers) or a stateless service (`ask({spec, prompt})`).                                                                       |
-| [lib/harness/AgentSpec.js](./lib/harness/AgentSpec.js)   | `AgentSpecSchema`, `specProblems` (everything wrong, against the runner), `agentOptionsFor` (a spec as harness options, connecting MCP servers and discovering services as journaled steps), `permissionEntries`. |
-| [lib/harness/Guardrails.js](./lib/harness/Guardrails.js) | `guardrailHooks` (one chain per point), `guardrailProblems`, `verifyGuards` (the guard mark, through the Admin API), `GuardInput` / `GuardDecision` (a guard's contract), `checkPatterns`, `GUARD_DEFAULTS`.      |
+| Module                                                       | Purpose                                                                                                                                                                                                           |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [lib/harness/Sandbox.js](./lib/harness/Sandbox.js)           | `openTurnSandbox` (lazy, shared acquisition; `release` suspends), `destroySandbox`, `localFolderProvider`, `sandboxProviders`, `checkProvider`, `containedPath`.                                                  |
+| [lib/harness/SandboxTools.js](./lib/harness/SandboxTools.js) | `sandboxTools(turnSandbox, {files, commands})`: `list_files`, `read_file`, `write_file`, `run_command`, each one journaled step.                                                                                  |
+| [lib/harness/Runner.js](./lib/harness/Runner.js)             | `defineAgentRunner`: a session agent (`configure`, `spec` on the controller, besides the session handlers; the spec is handed to each turn as it starts) or a stateless service (`ask({spec, prompt})`).          |
+| [lib/harness/AgentSpec.js](./lib/harness/AgentSpec.js)       | `AgentSpecSchema`, `specProblems` (everything wrong, against the runner), `agentOptionsFor` (a spec as harness options, connecting MCP servers and discovering services as journaled steps), `permissionEntries`. |
+| [lib/harness/Guardrails.js](./lib/harness/Guardrails.js)     | `guardrailHooks` (one chain per point), `guardrailProblems`, `verifyGuards` (the guard mark, through the Admin API), `GuardInput` / `GuardDecision` (a guard's contract), `checkPatterns`, `GUARD_DEFAULTS`.      |
 
-What it does not do: no shell, no files, no sandbox (Tier 3), so skills with scripts and tools that are binaries still need an
-execution environment. `bun run test:live` runs every helper against a real Restate server with scripted models and a minimal
+#### A sandbox per session
+
+A session's **sandbox** is its tool execution environment and persistent workspace, after the reference's `sandbox/` and
+`docs/sandboxes.md`: files one turn writes are there for the next turns of the session. There is no sandbox service: the session
+object keeps the provider's ref in its state, and its turns run one at a time, so no lease is needed.
+
+```js
+import { defineAgentRunner, localFolderProvider } from '@empyria/restate/harness'
+
+export const Agents = defineAgentRunner({
+	name: 'Agents',
+	llm: readLlmEnv(),
+	sandbox: localFolderProvider({ root: '/var/lib/agents' }), // <root>/<agent>/<session key>
+})
+// curl :8080/Agents/<session>/configure --json '{"sandbox":{"files":"write","commands":true}}'
+```
+
+- **Lifecycle.** The first sandbox tool of a turn resumes the stored sandbox or provisions one (tools running alongside share
+  that one acquisition); the turn **always suspends** it when it ends, failures and cancellation included; `reset` destroys it
+  with its files (after any running turn). A turn that uses no sandbox tool does not touch it.
+- **Tools.** A spec grants them with `sandbox: {files: 'read' | 'write', commands: true}`: `list_files`, `read_file`,
+  `write_file` (64 KB), `run_command` (one foreground command, never retried: a transport error may come after it ran). Text
+  returned is cut at 12 KB with a note. A provider error or a path outside the workspace reaches the model as `sandbox_error`.
+  With `defineHarnessAgent`, pass `sandbox: provider` and build the tools from the turn's handle:
+  `agent: (input, { sandbox }) => ({ model, tools: sandboxTools(sandbox, { files: 'read' }) })`.
+- **Providers.** `{name, provision, suspend, resume, destroy, connect}`: each lifecycle call and each client method runs in its
+  own journaled `run` with that run's `AbortSignal`; `connect` is synchronous and builds a client around the ref; the ref
+  (`{provider: name, …}`, small JSON) is the only provider data Restate stores. Operations must be safe to retry.
+  `sandboxProviders({local, nomad}, 'local')` makes new sandboxes with the default and keeps every existing ref on the provider
+  that made it.
+- **`localFolderProvider` is not a security boundary.** Commands run as the service's user and can read what it can; they get a
+  minimal environment (`PATH`, `LANG`, `HOME` = the workspace, `TERM=dumb`), never the service's, so no API key or token is read
+  into the model's context or the journal. For development and trusted work.
+- **Adding a container provider** (Docker, Nomad: one container per turn over a volume per session): `provision` creates the
+  volume (named deterministically from agent and key, so a retry finds it) and returns `{provider, volume, container: null}`;
+  `resume` starts a container on the volume (reusing one the ref names only if it still runs) and returns the ref with it;
+  `suspend` stops it and returns the ref without it; `destroy` removes both; `connect` wraps the runtime's exec and file API,
+  keeping paths inside the workspace. Keep credentials out of the ref.
+
+What it does not do: running a skill's scripts by itself (a spec with `commands` can run them in the sandbox). `bun run test:live` runs every helper against a real Restate server with scripted models and a minimal
 MCP server ([test/harness/harness.live.js](./test/harness/harness.live.js)).
 
 ### Recurring jobs

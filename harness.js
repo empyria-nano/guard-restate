@@ -19,7 +19,15 @@ export * from './lib/harness/Connect.js'
 
 export * from './lib/harness/Conversations.js'
 
+export * from './lib/harness/Retention.js'
+
+export * from './lib/harness/Controller.js'
+
 export * from './lib/harness/Agent.js'
+
+export * from './lib/harness/Sandbox.js'
+
+export * from './lib/harness/SandboxTools.js'
 
 export * from './lib/harness/SkillTool.js'
 

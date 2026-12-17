@@ -10,7 +10,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import * as restate from '@restatedev/restate-sdk'
-import { client, iface, run, state } from '@restatedev/restate-sdk-gen'
+import { client, gen, iface, run, state } from '@restatedev/restate-sdk-gen'
 import {
 	asyncTool,
 	defineAgentRunner,
@@ -21,6 +21,7 @@ import {
 	handlerTool,
 	instructionsFrom,
 	journaledModel,
+	localFolderProvider,
 	mcpToolSet,
 	modelLimits,
 	permissions,
@@ -31,7 +32,13 @@ import {
 	skillTool,
 	textSkills,
 } from '../../harness.js'
-import { defineObject, defineService, definePubsub, withValidation } from '../../index.js'
+import {
+	defineObject,
+	defineService,
+	definePubsub,
+	withCompanions,
+	withValidation,
+} from '../../index.js'
 
 const SERVER = path.resolve(import.meta.dir, '../../node_modules/.bin/restate-server')
 
@@ -388,6 +395,80 @@ const Steered = defineHarnessAgent({
 	agent: { model: steerModel.model, tools: { ask: questionTool({ timeout: 60_000 }) } },
 })
 
+// 5b. The controller: a busy session queues, steering a turn that is over opens the next one, an interrupt brings a replacement.
+// Turn prompts start with `T `, steering messages with `S `. `T tool:<gate>` waits in a tool until the test opens the gate;
+// `T hold:<gate>` answers at once and then holds the turn in its `close`, after the run has stopped reading steering.
+const gates = new Map()
+const gate = (name) => {
+	if (!gates.has(name)) {
+		let open
+		const opened = new Promise((resolve) => {
+			open = resolve
+		})
+		gates.set(name, { opened, open, reached: false })
+	}
+	return gates.get(name)
+}
+const waitAt = async (name) => {
+	const g = gate(name)
+	g.reached = true
+	await g.opened
+}
+const queuedModel = scripted((messages) => {
+	const last = messages[messages.length - 1]
+	const before = messages[messages.length - 2]
+	// A steering message that no turn took is a turn of its own.
+	if (last.role === 'user' && last.content.startsWith('S ') && before?.role === 'assistant')
+		return final(`requeued: ${last.content}`)
+	let start = 0
+	messages.forEach((m, i) => {
+		if (m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('T '))
+			start = i
+	})
+	const turn = messages.slice(start)
+	const prompt = turn[0].content
+	const steering = turn
+		.slice(1)
+		.filter((m) => m.role === 'user')
+		.map((m) => m.content)
+	const waits = prompt.match(/^T tool:(\S+)/)
+	if (waits && !turn.some((m) => m.role === 'tool')) return call('wait', { gate: waits[1] })
+	return final(`${prompt} | saw: ${steering.join(' / ')}`)
+})
+const Queued = defineHarnessAgent({
+	name: 'Queued',
+	memory: 'session',
+	agent: (input) => {
+		const hold = input.prompt.match(/^T hold:(\S+)/)
+		return {
+			model: queuedModel.model,
+			tools: {
+				wait: asyncTool({
+					description: 'Waits at a gate.',
+					input: {
+						type: 'object',
+						properties: { gate: { type: 'string' } },
+						required: ['gate'],
+					},
+					output: { type: 'object' },
+					async execute({ gate: name }) {
+						await waitAt(name)
+						return { opened: name }
+					},
+				}),
+			},
+			...(hold
+				? {
+						close: () =>
+							gen(function* () {
+								yield* run(() => waitAt(hold[1]), { name: 'hold' })
+							}),
+					}
+				: {}),
+		}
+	},
+})
+
 // 6. A long session: the conversation lives in an external store, not in the object's state.
 const kvStore = new Map()
 const kv = {
@@ -687,7 +768,60 @@ const agentSpec = {
 	],
 }
 
+// 10. A sandbox: the session's persistent workspace, granted by a runner's spec, on the local-folder provider.
+const sandboxRoot = mkdtempSync(path.join(os.tmpdir(), 'harness-sandbox-'))
+const sandboxCalls = []
+const localSandbox = localFolderProvider({ root: sandboxRoot })
+const countedSandbox = {
+	...localSandbox,
+	...Object.fromEntries(
+		['provision', 'suspend', 'resume', 'destroy'].map((operation) => [
+			operation,
+			async (...args) => {
+				sandboxCalls.push(operation)
+				return localSandbox[operation](...args)
+			},
+		]),
+	),
+}
+const sandboxModel = scripted((messages) => {
+	const prompt = messages.filter((m) => m.role === 'user').at(-1).content
+	const results = turnResults(messages).map((m) => m.result)
+	const done = () => final(JSON.stringify(results))
+	if (prompt === 'W1') {
+		// Two sandbox tools in one batch: they share one acquisition.
+		if (results.length === 0)
+			return {
+				type: 'tool_calls',
+				calls: [
+					{ id: 'w1', name: 'write_file', input: { path: 'a.txt', content: 'hello' } },
+					{ id: 'w2', name: 'list_files', input: { path: '.' } },
+				],
+			}
+		if (results.length === 2)
+			return call('run_command', { command: 'cat a.txt; echo " $HOME"' })
+		return done()
+	}
+	if (prompt === 'R1' && results.length === 0) return call('read_file', { path: 'a.txt' })
+	if (prompt === 'X1' && results.length === 0)
+		return call('read_file', { path: '../../etc/hosts' })
+	return done()
+})
+const SandboxRunner = defineAgentRunner({
+	name: 'AgentsWithSandbox',
+	createModel: () => sandboxModel.model,
+	sandbox: countedSandbox,
+})
+
 // ---------------------------------------------------------------- the server around them
+
+const readFileSafe = (file) => {
+	try {
+		return readFileSync(file, 'utf8')
+	} catch {
+		return undefined
+	}
+}
 
 const freePort = () =>
 	new Promise((resolve) => {
@@ -750,6 +884,7 @@ beforeAll(async () => {
 		Weather,
 		Toolbox,
 		Steered,
+		Queued,
 		Remembering,
 		Specialist,
 		GenCounter,
@@ -759,9 +894,12 @@ beforeAll(async () => {
 		PersonInbox,
 		AskingInbox,
 		...defineRunners(),
+		SandboxRunner,
 		definePubsub('AgentProgress'),
 	]
-	endpoint = http2.createServer(restate.createEndpointHandler({ services }))
+	endpoint = http2.createServer(
+		restate.createEndpointHandler({ services: withCompanions(services) }),
+	)
 	await new Promise((resolve) => endpoint.listen(endpointPort, '127.0.0.1', resolve))
 
 	await waitFor(() => fetch(`${adminUrl}/health`).then((r) => r.ok))
@@ -783,6 +921,7 @@ afterAll(async () => {
 	await new Promise((r) => setTimeout(r, 500))
 	if (baseDir) rmSync(baseDir, { recursive: true, force: true })
 	rmSync(skillDir, { recursive: true, force: true })
+	rmSync(sandboxRoot, { recursive: true, force: true })
 })
 
 // ---------------------------------------------------------------- the tests
@@ -793,7 +932,9 @@ describe('defineHarnessAgent on a live Restate', () => {
 		const asked = await waitFor(async () =>
 			notices.find((n) => n.event === 'asked' && n.key === 'q1'),
 		)
-		expect(asked).toMatchObject({ kind: 'question', question: 'Go on?', invocationId })
+		// The question comes from the turn, which runs in the session object (not the ask that waits for it).
+		expect(asked).toMatchObject({ kind: 'question', question: 'Go on?' })
+		expect(asked.invocationId).not.toBe(invocationId)
 		expect(await post('Asking/q1/answer', { id: asked.id, answer: 'yes' })).toEqual({
 			delivered: true,
 		})
@@ -803,7 +944,7 @@ describe('defineHarnessAgent on a live Restate', () => {
 			id: asked.id,
 			kind: 'question',
 			outcome: 'answered',
-			invocationId,
+			invocationId: asked.invocationId,
 			key: 'q1',
 		})
 
@@ -838,7 +979,9 @@ describe('defineHarnessAgent on a live Restate', () => {
 			const current = await post('Assistant/s1/status')
 			return current.requests.length > 0 ? current : undefined
 		})
-		expect(status.running).toBe(invocationId)
+		expect(status.running).toEqual(expect.any(String))
+		expect(status.turn).toMatchObject({ message: 'Where is my order?', steering: [] })
+		expect(status.queue).toEqual([])
 		expect(status.plan).toEqual([
 			{ content: 'ask which order', status: 'in_progress' },
 			{ content: 'look it up', status: 'pending' },
@@ -875,7 +1018,12 @@ describe('defineHarnessAgent on a live Restate', () => {
 		expect(names).not.toContain('run_program')
 
 		// After the turn: nothing pending, nothing running; the conversation is there and the next turn sees it.
-		expect(await post('Assistant/s1/status')).toMatchObject({ running: null, requests: [] })
+		expect(await post('Assistant/s1/status')).toMatchObject({
+			running: null,
+			turn: null,
+			queue: [],
+			requests: [],
+		})
 		const history = await post('Assistant/s1/history', { from: 0, limit: 100 })
 		expect(history.messages[0]).toEqual({ role: 'user', content: 'Where is my order?' })
 		expect(history.messages.length).toBeGreaterThan(8)
@@ -929,10 +1077,6 @@ describe('defineHarnessAgent on a live Restate', () => {
 	}, 30_000)
 
 	test('steer and interrupt a running turn', async () => {
-		expect(await post('Steered/t1/steer', { message: 'nobody listens' })).toEqual({
-			delivered: false,
-			reason: 'no turn is running',
-		})
 		const { invocationId } = await post('Steered/t1/ask/send', { prompt: 'start' })
 		const status = await waitFor(async () => {
 			const current = await post('Steered/t1/status')
@@ -940,6 +1084,7 @@ describe('defineHarnessAgent on a live Restate', () => {
 		})
 		expect(await post('Steered/t1/steer', { message: 'use Fahrenheit' })).toEqual({
 			delivered: true,
+			id: expect.any(String),
 		})
 		await post('Steered/t1/answer', { id: status.requests[0].id, answer: 'yes' })
 		const steered = await attach(invocationId)
@@ -954,6 +1099,150 @@ describe('defineHarnessAgent on a live Restate', () => {
 		const stopped = await attach(second.invocationId)
 		expect(stopped).toMatchObject({ status: 'interrupted', reason: 'changed my mind' })
 		expect(await post('Steered/t2/status')).toMatchObject({ running: null, requests: [] })
+		// Without a running turn a steering message starts one.
+		expect(await post('Steered/t3/steer', { message: 'hello' })).toMatchObject({
+			delivered: false,
+			reason: 'no turn is running',
+			decision: 'start',
+		})
+		await waitFor(async () => (await post('Steered/t3/status')).requests.length > 0)
+		await post('Steered/t3/interrupt', { reason: 'enough' })
+	}, 60_000)
+
+	test('controller: steering during a tool reaches the turn', async () => {
+		const { invocationId } = await post('Queued/k1/ask/send', { prompt: 'T tool:g1' })
+		await waitFor(async () => gate('g1').reached)
+		const steered = await post('Queued/k1/steer', { message: 'S use Fahrenheit' })
+		expect(steered).toEqual({ delivered: true, id: expect.any(String) })
+		const status = await post('Queued/k1/status')
+		expect(status.turn.steering).toEqual([{ id: steered.id, message: 'S use Fahrenheit' }])
+		gate('g1').open()
+		const result = await attach(invocationId)
+		// The run records steering as a runtime note the model sees in order.
+		expect(result.status).toBe('completed')
+		expect(result.output).toStartWith('T tool:g1 | saw: ')
+		expect(result.output).toContain('S use Fahrenheit')
+		// It took the message: nothing is queued again.
+		const after = await waitFor(async () => {
+			const current = await post('Queued/k1/status')
+			return current.running === null ? current : undefined
+		})
+		expect(after.queue).toEqual([])
+	}, 30_000)
+
+	test('controller: steering that arrives as the turn ends opens the next turn', async () => {
+		const { invocationId } = await post('Queued/k2/ask/send', { prompt: 'T hold:h2' })
+		// The run is over; the turn is still running (in its close).
+		await waitFor(async () => gate('h2').reached)
+		expect(await post('Queued/k2/steer', { message: 'S too late' })).toMatchObject({
+			delivered: true,
+		})
+		gate('h2').open()
+		expect(await attach(invocationId)).toMatchObject({
+			status: 'completed',
+			output: 'T hold:h2 | saw: ',
+		})
+		const history = await waitFor(async () => {
+			const page = await post('Queued/k2/history', { from: 0, limit: 50 })
+			return page.messages.some((m) => m.content === 'requeued: S too late')
+				? page
+				: undefined
+		})
+		expect(history.messages.map((m) => m.content)).toEqual([
+			'T hold:h2',
+			'T hold:h2 | saw: ',
+			'S too late',
+			'requeued: S too late',
+		])
+	}, 30_000)
+
+	test('controller: a busy session queues asks and submits, first in first out', async () => {
+		const first = await post('Queued/k3/ask/send', { prompt: 'T tool:g3' })
+		await waitFor(async () => gate('g3').reached)
+		const second = await post('Queued/k3/ask/send', { prompt: 'T second' })
+		await waitFor(async () => (await post('Queued/k3/status')).queue.length === 1)
+		expect(await post('Queued/k3/submit', { prompt: 'T third' })).toEqual({
+			decision: 'queue',
+			position: 2,
+		})
+		expect((await post('Queued/k3/status')).queue.map((q) => q.message)).toEqual([
+			'T second',
+			'T third',
+		])
+		gate('g3').open()
+		expect((await attach(first.invocationId)).output).toBe('T tool:g3 | saw: ')
+		expect((await attach(second.invocationId)).output).toBe('T second | saw: ')
+		const history = await waitFor(async () => {
+			const page = await post('Queued/k3/history', { from: 0, limit: 50 })
+			return page.messages.some((m) => m.content === 'T third | saw: ') ? page : undefined
+		})
+		expect(history.messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+			'T tool:g3',
+			'T second',
+			'T third',
+		])
+	}, 30_000)
+
+	test('controller: an interrupt with a replacement runs it next', async () => {
+		const { invocationId } = await post('Queued/k4/ask/send', { prompt: 'T tool:g4' })
+		await waitFor(async () => gate('g4').reached)
+		expect(
+			await post('Queued/k4/interrupt', { reason: 'changed my mind', message: 'T instead' }),
+		).toEqual({ delivered: true, queued: true })
+		expect((await post('Queued/k4/status')).turn.interrupting).toBe(true)
+		gate('g4').open()
+		expect(await attach(invocationId)).toMatchObject({
+			status: 'interrupted',
+			reason: 'changed my mind',
+		})
+		await waitFor(async () => {
+			const page = await post('Queued/k4/history', { from: 0, limit: 50 })
+			return page.messages.some((m) => m.content === 'T instead | saw: ')
+		})
+	}, 30_000)
+
+	test('a sandbox: acquired once by the first tools, suspended after each turn, resumed, destroyed by reset', async () => {
+		expect(
+			await post('AgentsWithSandbox/b1/configure', {
+				sandbox: { files: 'write', commands: true },
+			}),
+		).toEqual({ configured: true })
+		// A turn that uses no sandbox tool does not touch it.
+		await post('AgentsWithSandbox/b1/ask', { prompt: 'N1' })
+		expect(sandboxCalls).toEqual([])
+
+		const first = JSON.parse((await post('AgentsWithSandbox/b1/ask', { prompt: 'W1' })).output)
+		// The batch's two results come in the order they finished.
+		expect(first.slice(0, 2)).toContainEqual({
+			status: 'success',
+			output: 'Wrote 5 bytes to a.txt',
+		})
+		expect(
+			first.slice(0, 2).some((r) => r.status === 'success' && Array.isArray(r.output)),
+		).toBe(true)
+		const workspace = path.join(sandboxRoot, 'AgentsWithSandbox', 'b1')
+		expect(first[2]).toEqual({
+			status: 'success',
+			output: { exitCode: 0, stdout: `hello ${workspace}\n`, stderr: '' },
+		})
+		expect(sandboxCalls).toEqual(['provision', 'suspend'])
+
+		// The next turn finds the file: resumed, not provisioned.
+		const second = JSON.parse((await post('AgentsWithSandbox/b1/ask', { prompt: 'R1' })).output)
+		expect(second).toEqual([{ status: 'success', output: 'hello' }])
+		expect(sandboxCalls).toEqual(['provision', 'suspend', 'resume', 'suspend'])
+
+		// A path outside the workspace reaches the model as the call's error.
+		const escaped = JSON.parse(
+			(await post('AgentsWithSandbox/b1/ask', { prompt: 'X1' })).output,
+		)
+		expect(escaped[0]).toMatchObject({ status: 'error', code: 'sandbox_error' })
+		expect(escaped[0].message).toContain('leaves the sandbox')
+
+		// reset destroys it, after any turn.
+		await post('AgentsWithSandbox/b1/reset')
+		await waitFor(async () => sandboxCalls.includes('destroy'))
+		expect(readFileSafe(path.join(workspace, 'a.txt'))).toBeUndefined()
 	}, 60_000)
 
 	test('a long session keeps its conversation in an external store, and history reads it', async () => {
@@ -961,7 +1250,8 @@ describe('defineHarnessAgent on a live Restate', () => {
 		expect((await post('Remembering/r1/ask', { prompt: 'second' })).output).toBe('turn 2 saw 3')
 		const keys = [...kvStore.keys()]
 		expect(keys.length).toBeGreaterThan(0)
-		expect(keys.every((key) => key.startsWith('Remembering/r1/'))).toBe(true)
+		// Scoped by the object that runs the turns.
+		expect(keys.every((key) => key.startsWith('RememberingTurns/r1/'))).toBe(true)
 		const history = await post('Remembering/r1/history', { from: 0, limit: 10 })
 		expect(history.messages.map((m) => m.content)).toEqual([
 			'first',
@@ -1055,7 +1345,9 @@ describe('defineHarnessAgent on a live Restate', () => {
 		expect((await post('AgentsBySpec/a4/status')).approvedAlways).toEqual(['get_weather'])
 		// reset forgets it with the rest of the session.
 		await post('AgentsBySpec/a4/reset')
-		expect((await post('AgentsBySpec/a4/status')).approvedAlways).toEqual([])
+		await waitFor(
+			async () => (await post('AgentsBySpec/a4/status')).approvedAlways.length === 0,
+		)
 	}, 60_000)
 
 	test('an agent runner: without approveAlways, "always" in an answer approves only that call', async () => {

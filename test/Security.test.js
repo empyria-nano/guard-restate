@@ -6,10 +6,13 @@ import { createEndpointHandler } from '@restatedev/restate-sdk/fetch'
 import { defineObject, defineService, defineWorkflow } from '../lib/Admin.js'
 import { serveEndpoint } from '../lib/Endpoint.js'
 import {
+	attachCompanions,
+	companionsOf,
 	endpointOptions,
 	IDENTITY_KEYS_ENV,
 	IDENTITY_REQUIRED_ENV,
 	resolveIdentityKeys,
+	withCompanions,
 	withPrivate,
 } from '../lib/Security.js'
 
@@ -119,6 +122,23 @@ describe('endpointOptions', () => {
 			services,
 			identityKeys: [KEY],
 		})
+	})
+
+	test('serves the companions of a definition with it, each once', () => {
+		const turns = defineObject({ name: 'Turns', handlers: { turn: async () => null } })
+		const controller = attachCompanions(
+			defineObject({ name: 'Controller', handlers: { ask: async () => null } }),
+			[turns],
+		)
+		const other = defineService({ name: 'Other', handlers: { go: async () => null } })
+		expect(companionsOf(controller)).toEqual([turns])
+		expect(companionsOf(other)).toEqual([])
+		// Not an enumerable property: the definition looks as before.
+		expect(Object.keys(controller)).not.toContain('companions')
+		expect(endpointOptions({ services: [controller, other, turns], env: {} })).toEqual({
+			services: [controller, turns, other],
+		})
+		expect(withCompanions(undefined)).toBeUndefined()
 	})
 })
 

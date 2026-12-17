@@ -9,6 +9,7 @@ import {
 	specProblems,
 } from '../../harness.js'
 import { createValidator } from '@empyria/common'
+import { companionsOf } from '../../index.js'
 
 /** Runs an operation that never touches Restate (rules only) and returns its value. */
 const settle = (op) => {
@@ -285,13 +286,17 @@ describe('defineAgentRunner', () => {
 			'answer',
 			'ask',
 			'configure',
+			'enqueue',
 			'history',
 			'interrupt',
 			'reset',
 			'spec',
 			'status',
 			'steer',
+			'submit',
+			'turnEnded',
 		])
+		expect(companionsOf(runner).map((definition) => definition.name)).toEqual(['AgentsTurns'])
 		expect(
 			Object.keys(defineAgentRunner({ name: 'Once', llm, memory: 'none' }).service),
 		).toEqual(['ask'])
@@ -319,11 +324,12 @@ describe('defineAgentRunner', () => {
 			abortTimeout: { minutes: 1 },
 			journalRetention: { hours: 1 },
 		})
-		expect(session.options).toMatchObject({
-			inactivityTimeout: { days: 31 },
-			abortTimeout: { minutes: 1 },
-			journalRetention: { hours: 1 },
-		})
+		for (const definition of [session, ...companionsOf(session)])
+			expect(definition.options).toMatchObject({
+				inactivityTimeout: { days: 31 },
+				abortTimeout: { minutes: 1 },
+				journalRetention: { hours: 1 },
+			})
 		const once = defineAgentRunner({ name: 'Once', llm, memory: 'none' })
 		expect(once.options.inactivityTimeout).toBeUndefined()
 	})
