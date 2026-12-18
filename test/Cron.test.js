@@ -11,7 +11,10 @@ import {
 	setJobStateName,
 	JOB_STATE_NAME,
 	STALE_AFTER_MS,
+	CRON_JOB_REQUEST_SCHEMA,
+	CRON_JOB_INFO_SCHEMA,
 } from '../lib/Cron.js'
+import { createEndpointHandler } from '@restatedev/restate-sdk/fetch'
 import { TerminalError } from '@restatedev/restate-sdk'
 
 describe('setJobStateName', () => {
@@ -745,5 +748,61 @@ describe('the ingress helpers and the cron object name', () => {
 			).rejects.toThrow(TypeError)
 		}
 		expect(calls).toEqual([])
+	})
+})
+
+describe('published schemas', () => {
+	/** What Restate receives about a definition: the SDK's real discovery answer. */
+	const discovered = async (definition) => {
+		const endpoint = createEndpointHandler({ services: [definition], bidirectional: false })
+		const answer = await endpoint(
+			new Request('http://endpoint/discover', {
+				headers: { accept: 'application/vnd.restate.endpointmanifest.v4+json' },
+			}),
+		)
+		return (await answer.json()).services[0]
+	}
+
+	test('every handler of the cron object and the initiator publishes input, output and a description', async () => {
+		for (const definition of [
+			cronJob,
+			cronJobInitiator,
+			defineCronJob({ name: 'ReportCron' }),
+		]) {
+			for (const handler of (await discovered(definition)).handlers) {
+				expect(handler.input.jsonSchema).toBeDefined()
+				expect(handler.output.jsonSchema).toBeDefined()
+				expect(handler.input.required).toBe(false)
+				expect(typeof handler.documentation).toBe('string')
+			}
+		}
+	})
+
+	test('the request and info schemas, and null for none', async () => {
+		const handlers = Object.fromEntries(
+			(await discovered(cronJob)).handlers.map((handler) => [handler.name, handler]),
+		)
+		expect(handlers.ensure.input.jsonSchema).toEqual(CRON_JOB_REQUEST_SCHEMA)
+		expect(handlers.ensure.output.jsonSchema).toEqual(CRON_JOB_INFO_SCHEMA)
+		expect(handlers.initiate.input.jsonSchema).toEqual(CRON_JOB_REQUEST_SCHEMA)
+		expect(handlers.execute.input.jsonSchema.type).toBe('null')
+		expect(handlers.cancel.output.jsonSchema.type).toBe('null')
+		expect(handlers.getInfo.output.jsonSchema.anyOf[0]).toEqual(CRON_JOB_INFO_SCHEMA)
+		expect(CRON_JOB_REQUEST_SCHEMA.properties.timezone.type).toBe('string')
+	})
+
+	test('handler kinds and the object options are unchanged', async () => {
+		const service = await discovered(cronJob)
+		const kinds = Object.fromEntries(
+			service.handlers.map((handler) => [handler.name, handler.ty]),
+		)
+		expect(kinds).toEqual({
+			initiate: 'EXCLUSIVE',
+			ensure: 'EXCLUSIVE',
+			execute: 'EXCLUSIVE',
+			cancel: 'EXCLUSIVE',
+			getInfo: 'SHARED',
+		})
+		expect(cronJob.options).toEqual({ retryPolicy: RETRY_FOREVER })
 	})
 })

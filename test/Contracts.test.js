@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
 import { createEndpointHandler } from '@restatedev/restate-sdk/fetch'
 import { defineObject, defineService, defineWorkflow } from '../lib/Admin.js'
-import { handlerContract, withValidation } from '../lib/Validation.js'
+import { contractHandlerOptions, handlerContract, withValidation } from '../lib/Validation.js'
 
 const input = {
 	$schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -165,5 +165,82 @@ describe('no handler changes kind or behaviour', () => {
 		const original = handlers.go
 		defineService({ name: 'S', handlers })
 		expect(handlers.go).toBe(original)
+	})
+})
+
+describe('withValidation takes handler options', () => {
+	const killAfterFourMinutes = {
+		maxAttempts: 10,
+		initialInterval: { seconds: 5 },
+		maxInterval: { seconds: 30 },
+		onMaxAttempts: 'kill',
+	}
+	const cases = [
+		['defineWorkflow', (go) => defineWorkflow({ name: 'W', handlers: { run: go } }), 'run'],
+		['defineService', (go) => defineService({ name: 'S', handlers: { go } }), 'go'],
+		['defineObject', (go) => defineObject({ name: 'O', handlers: { go } }), 'go'],
+	]
+
+	for (const [name, make, handler] of cases) {
+		test(`${name}: registered with the handler, schemas still published`, async () => {
+			const published = await handlerOf(
+				make(
+					validated({
+						retryPolicy: killAfterFourMinutes,
+						inactivityTimeout: { minutes: 1 },
+						abortTimeout: 10_000,
+					}),
+				),
+				handler,
+			)
+			expect(published.retryPolicyMaxAttempts).toBe(10)
+			expect(published.retryPolicyOnMaxAttempts).toBe('KILL')
+			expect(published.retryPolicyMaxInterval).toBe(30_000)
+			expect(published.inactivityTimeout).toBe(60_000)
+			expect(published.abortTimeout).toBe(10_000)
+			expect(published.input.jsonSchema).toEqual(input)
+			expect(published.output.jsonSchema).toEqual(output)
+		})
+	}
+
+	test('kept on the contract, and absent when none is given', () => {
+		expect(handlerContract(validated({ retryPolicy: killAfterFourMinutes })).options).toEqual({
+			retryPolicy: killAfterFourMinutes,
+		})
+		expect(handlerContract(validated({ retryPolicy: undefined }))).toEqual({ input, output })
+	})
+
+	test('metadata is merged under the tool and guard keys', async () => {
+		const published = await handlerOf(
+			defineService({
+				name: 'S',
+				handlers: {
+					go: validated({ tool: 'greet', guard: true, metadata: { owner: 'team-a' } }),
+				},
+			}),
+			'go',
+		)
+		expect(published.metadata).toEqual({
+			owner: 'team-a',
+			'restate.dev/agent': 'greet',
+			'restate.dev/guard': 'true',
+		})
+	})
+
+	test('an unknown option or a metadata value that is not a string is a TypeError', () => {
+		expect(() => validated({ retrypolicy: {} })).toThrow(TypeError)
+		expect(() => validated({ input: {} })).toThrow(TypeError)
+		expect(() => validated({ metadata: { n: 1 } })).toThrow(TypeError)
+	})
+
+	test('contractHandlerOptions: the schemas cannot be overridden by an option', () => {
+		const options = contractHandlerOptions({
+			input,
+			output,
+			options: { ingressPrivate: true },
+		})
+		expect(options.ingressPrivate).toBe(true)
+		expect(options.input.jsonSchema).toBe(input)
+		expect(options.output.jsonSchema).toBe(output)
 	})
 })

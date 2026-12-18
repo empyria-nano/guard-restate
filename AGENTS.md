@@ -281,7 +281,14 @@ cannot drift.
   `serde`, which may not speak JSON.
 - `withValidation`'s fourth argument takes a `description`, published with the handler. A definition's own `description` and
   `metadata` are passed on as before; `metadata` values must be strings, so a schema does not go there.
-- `defineAgent` builds on `defineService`/`defineObject`, so its `ask` publishes too. The Cron definitions use `restate.object` directly and do not.
+- `withValidation` also takes the SDK's per-handler options (`HANDLER_OPTIONS`: `retryPolicy`, `inactivityTimeout`, `abortTimeout`,
+  retention, `ingressPrivate`, `preemptable`, `asTerminalError`, `metadata`); they are kept on the contract and registered by
+  `contractHandlerOptions`, which `withContracts` and the harness's `withRetention` both use. An unknown option is a `TypeError`,
+  so a misspelt `retryPolicy` is not silently dropped. Wrapping a validated handler with `restate.handlers.*` by hand loses its
+  schemas: pass the option to `withValidation` instead.
+- `defineAgent` builds on `defineService`/`defineObject`, so its `ask` publishes too. The Cron definitions use `restate.object`
+  directly and publish through each handler's own options (`CRON_JOB_REQUEST_SCHEMA`, `CRON_JOB_INFO_SCHEMA`, `null` for no
+  input or output): published only, `normalizeRequest` stays the check, so their behaviour and error codes are unchanged.
 
 ## Tracing (`lib/Telemetry.js`)
 
