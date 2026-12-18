@@ -1,6 +1,6 @@
 {
 	"name": "@empyria/restate",
-	"version": "0.6.0",
+	"version": "0.6.1",
 	"description": "Restate.dev helpers for the Empyria nanoservice framework",
 	"license": "MIT",
 	"author": "Imre Fazekas <imre.fazekas@icloud.com>",
@@ -53,15 +53,15 @@
 		"@restatedev/restate-sdk-clients": "1.19.0",
 		"@restatedev/restate-sdk-core": "1.19.0",
 		"@restatedev/restate-sdk-opentelemetry": "1.19.0",
-		"croner": "11.1.0"
+		"croner": "11.2.0"
 	},
 	"devDependencies": {
-		"@ai-sdk/openai-compatible": "3.0.107",
-		"@ai-sdk/provider": "4.0.42",
+		"@ai-sdk/openai-compatible": "3.0.109",
+		"@ai-sdk/provider": "4.0.43",
 		"@restatedev/harness": "0.4.0",
 		"@restatedev/restate-sdk-gen": "1.19.0",
 		"@restatedev/restate-server": "1.8.2",
-		"ai": "7.1.10",
+		"ai": "7.1.14",
 		"oxfmt": "0.83.0",
 		"oxlint": "1.98.0",
 		"zod": "4.6.7"
