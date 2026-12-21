@@ -490,6 +490,17 @@ describe('getCronJob and cancelCronJob', () => {
 		expect(calls).toEqual(['http://r/CronJob/a:1/cancel', 'http://r/CronJob/a:1/getInfo'])
 	})
 
+	test('getCronJob and cancelCronJob send JSON null, never an empty body', async () => {
+		const bodies = []
+		globalThis.fetch = async (_url, init) => {
+			bodies.push(init?.body)
+			return new Response('', { status: 200 })
+		}
+		await getCronJob({ restateURL: 'http://r', id: 'a:1' })
+		await cancelCronJob({ restateURL: 'http://r', id: 'a:1' })
+		expect(bodies).toEqual(['null', 'null', 'null'])
+	})
+
 	test('cancelCronJob fails when the job is still there afterwards', async () => {
 		respond([undefined, { request: {} }])
 		expect(cancelCronJob({ restateURL: 'http://r', id: 'a:1' })).rejects.toThrow(
