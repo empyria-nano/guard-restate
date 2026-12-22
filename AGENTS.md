@@ -70,6 +70,11 @@ peer dependencies (and devDependencies for the tests), like the AI SDK for `lib/
   sub-agents included. Model limits are not a default: the harness assumes a 200,000-token window, so agents spread
   `harnessModelOptions(env, {limit})` (`{context, output}` as fluamus' `llm-endpoints.json` keeps them, else
   `MODEL_CONTEXT_WINDOW` / `MODEL_OUTPUT_TOKENS` from `process.env`, since `readLlmEnv` keeps only three keys).
+- **An agent's `output` and its tools.** `harnessModel` tells the model the answer schema in the instructions
+  (`outputInInstructions`) and sends `response_format` only when the request has no tools. `createOpenAICompatible` drops the
+  schema (it sends a bare `json_object`), and an endpoint may drop the tools when both come together, which made agents answer
+  without their skills or plan. The harness still checks every answer. A `createModel` of your own that does not go through
+  `harnessModel` needs the wrapper too.
 - **`history` with a store of its own** calls `conversation(null)`: it has no request. `externalConversation` scopes its keys by
   the handler's own service and key (`handlerRequest()`), so it finds the session either way; a backend without `page` shows none.
 - **`skillTool`** wraps the harness's `agentTool` and calls its `execute` with `{task}` built from the typed input. Keep it

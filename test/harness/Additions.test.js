@@ -4,6 +4,7 @@ import {
 	HARNESS_AGENT_DEFAULTS,
 	harnessModelOptions,
 	modelLimits,
+	outputInInstructions,
 	readModelLimits,
 	SKILL_TASK_INPUT,
 	skillTool,
@@ -12,6 +13,58 @@ import {
 import { defineService, withValidation } from '../../index.js'
 
 const env = { LLM_BASE_URL: 'http://llm.test/v1', MODEL_ID: 'm' }
+
+describe('the answer schema of an agent', () => {
+	const outputSchema = { type: 'object', properties: { ok: { type: 'boolean' } } }
+	const tools = [{ name: 'plan', description: 'Plans', inputSchema: {} }]
+	/** Asks the wrapped model once: what it was sent, and what comes back. */
+	const ask = (request, response) => {
+		let sent
+		const turn = outputInInstructions(function* (seen) {
+			sent = seen
+			return yield response
+		})({ messages: [], tools: [], ...request })
+		turn.next()
+		return { sent, response: turn.next(response).value }
+	}
+	const final = (text) => ({ type: 'final', text })
+
+	test('is told in the instructions, and JSON is not forced while there are tools', () => {
+		const { sent } = ask({ instructions: 'Be brief.', outputSchema, tools }, final('{}'))
+		expect(sent.outputSchema).toBeUndefined()
+		expect(sent.tools).toBe(tools)
+		expect(sent.instructions).toStartWith('Be brief.')
+		expect(sent.instructions).toContain(JSON.stringify(outputSchema))
+	})
+
+	test('without tools JSON is still asked for, and the schema is told too', () => {
+		const { sent } = ask({ outputSchema }, final('{}'))
+		expect(sent.outputSchema).toBe(outputSchema)
+		expect(sent.instructions).toContain(JSON.stringify(outputSchema))
+	})
+
+	test('an agent without a schema is left alone', () => {
+		const { sent, response } = ask({ instructions: 'Hi', tools }, final('{"ok":true}'))
+		expect(sent).toEqual({ messages: [], instructions: 'Hi', tools })
+		expect(response).toEqual(final('{"ok":true}'))
+	})
+
+	test('the answer is read from the text or its one fenced block', () => {
+		const answer = (text) => ask({ outputSchema, tools }, final(text)).response.output
+		expect(answer('{"ok":true}')).toEqual({ ok: true })
+		expect(answer('Here it is:\n```json\n{"ok":true}\n```')).toEqual({ ok: true })
+		// Left to the harness, which sends it back to the model.
+		expect(answer('It is fine.')).toBeUndefined()
+		expect(answer('```\n{"ok":true}\n```\nor\n```\n{"ok":false}\n```')).toBeUndefined()
+	})
+
+	test('tool calls and an output the provider parsed pass through', () => {
+		const calls = { type: 'tool_calls', calls: [{ id: '1', name: 'plan', input: {} }] }
+		expect(ask({ outputSchema, tools }, calls).response).toBe(calls)
+		const parsed = { type: 'final', text: '{"ok":false}', output: { ok: true } }
+		expect(ask({ outputSchema }, parsed).response).toBe(parsed)
+	})
+})
 
 describe('model limits', () => {
 	test('a model record becomes the harness options', () => {
